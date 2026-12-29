@@ -376,3 +376,79 @@ test "P2 CI gates" {
         assert ci_exit(d, false, false, true) == 0u8
     }
 }
+
+fn tui_fixture() -> TuiState {
+    let a = example("alpha", "one", "/a")
+    let b = example("alpha", "two", "/b")
+    b.content_sha256 = "other"
+    tui_state(build_report(2, [a,b,example("beta","one","/c"),example("beta","two","/d")], [], [], true))
+}
+
+fn decode_text(s: str) -> TuiKey {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(s)
+    tui_decode_key(buf.view_of())
+}
+
+test "TUI decode" {
+    assert decode_text("\x1b[A") == TuiKey.Up
+    assert decode_text("\x1b[B") == TuiKey.Down
+    assert decode_text("\x1b[Z") == TuiKey.PrevTab
+    assert decode_text("\x03") == TuiKey.Quit
+    assert decode_text("x") == TuiKey.Char(120)
+}
+
+test "TUI navigation and empty tabs" {
+    let st = tui_fixture()
+    tui_handle_key(mut st, .PageDown)
+    assert st.selected == 1
+    tui_handle_key(mut st, .PageUp)
+    assert st.selected == 0
+    for n in 1..6 {
+        tui_handle_key(mut st, .TabNum(n))
+        assert st.tab == n - 1
+        tui_handle_key(mut st, .End)
+        assert st.scroll <= st.selected
+    }
+    assert st.selected == 0
+    tui_handle_key(mut st, .NextTab)
+    assert st.tab == 0
+}
+
+test "TUI filter" {
+    let st = tui_fixture()
+    tui_handle_key(mut st, .Search)
+    tui_handle_key(mut st, .Char(66))
+    tui_handle_key(mut st, .Char(120))
+    assert tui_indices(st).is_empty()
+    tui_handle_key(mut st, .Backspace)
+    tui_handle_key(mut st, .Enter)
+    assert !st.searching
+    assert tui_indices(st).len() == 1
+    assert tui_indices(st)[0] == 1
+    tui_handle_key(mut st, .Esc)
+    assert st.filter.is_empty()
+}
+
+test "TUI conflict recommendations" {
+    let st = tui_fixture()
+    let first = tui_render(st,120,24)?
+    assert first.contains("chopux-blood 0.4.0")
+    assert first.contains("DIVERGED")
+    assert first.contains("Inspeccionar diff: versiones desincronizadas")
+    tui_handle_key(mut st, .Down)
+    let second = tui_render(st,80,24)?
+    assert second.contains("IDENTICAL COPY")
+    assert second.contains("Unificar copias idénticas con symlinks")
+}
+
+test "TUI escapes names and paths" {
+    let s = example("bad\x1b[31m","agent","/tmp/\x1b[32m")
+    let st = tui_state(build_report(1,[s],[],[],true))
+    tui_handle_key(mut st, .TabNum(3))
+    let frame = tui_render(st,120,24)?
+    assert frame.contains("bad?[31m")
+    assert frame.contains("/tmp/?[32m")
+    assert !frame.contains("\x1b[31m")
+    assert !frame.contains("\x1b[32m")
+}

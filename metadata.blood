@@ -14,14 +14,24 @@ fn slice(s: str, start: u64, end: u64) -> str {
     part.to_owned()
 }
 
-fn normalized(raw: str) -> Vec<str> {
-    let text = if raw.starts_with("﻿") { slice(raw, 3, raw.len()) } else { raw.clone() }
+fn next_line(raw: str, mut offset: u64) -> str {
+    let start = offset
+    while offset < raw.len() && raw.byte(offset) != 10 { offset += 1 }
+    let end = offset
+    if offset < raw.len() { offset += 1 }
+    if end > start && raw.byte(end - 1) == 13 { end -= 1 }
+    slice(raw, start, end)
+}
+
+fn yaml_lines(raw: str, start: u64, fenced: bool) -> (Vec<str>, bool) {
+    let offset = start
     let lines = Vec.new<str>()
-    for line in text.lines() {
-        if line.ends_with("\r") { lines.push(slice(line, 0, line.len() - 1)) }
-        else { lines.push(line.clone()) }
+    while offset < raw.len() {
+        let line = next_line(raw, mut offset)
+        if fenced && indent(line) == 0 && (line.trim() == "---" || line.trim() == "...") { return (lines, true) }
+        lines.push(line)
     }
-    lines
+    (lines, !fenced)
 }
 
 fn scalar(s: str) -> str {
@@ -159,25 +169,26 @@ fn yaml_fields(lines: Vec<str>, first: u64, end: u64, side: bool, mut meta: Meta
 }
 
 fn apply_openai(raw: str, mut meta: Metadata) {
-    let lines = normalized(raw)
+    let offset = if raw.starts_with("﻿") { 3u64 } else { 0u64 }
+    let lines = yaml_lines(raw, offset, false).0
     yaml_fields(lines, 0, lines.len(), true, mut meta)
 }
 
 fn parse_frontmatter(raw: str) -> Metadata {
     let meta = Metadata { name: "", description: "", globs: "", always_apply: "", invocation_mode: "model-invoked", invocation_source: "default" }
-    let lines = normalized(raw)
-    if lines.len() > 0 && lines[0].trim() == "---" {
-        for i in 1..lines.len() {
-            let line = lines[i]
-            if indent(line) == 0 && (line.trim() == "---" || line.trim() == "...") {
-                yaml_fields(lines, 1, i, false, mut meta)
+    let start = if raw.starts_with("﻿") { 3u64 } else { 0u64 }
+    let offset = start
+    let heading = false
+    while offset < raw.len() {
+        let first = offset == start
+        let t = next_line(raw, mut offset).trim()
+        if first && t == "---" {
+            let block = yaml_lines(raw, offset, true)
+            if block.1 {
+                yaml_fields(block.0, 0, block.0.len(), false, mut meta)
                 return meta
             }
         }
-    }
-    let heading = false
-    for line in lines {
-        let t = line.trim()
         if t.starts_with("# ") {
             if !heading && slice(t, 2, t.len()).trim().starts_with("/") {
                 restrict_invocation(mut meta, "slash-heading")
@@ -186,6 +197,7 @@ fn parse_frontmatter(raw: str) -> Metadata {
         } else if !t.is_empty() && meta.description.is_empty() {
             meta.description = t.clone()
         }
+        if heading && !meta.description.is_empty() { break }
     }
     meta
 }

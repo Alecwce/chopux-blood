@@ -10,8 +10,8 @@ priv fn ci_exit(report: ScanReport, conflict: bool, drift: bool, changes: bool) 
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.SystemFs, std.sys.SystemStdio } {
-        let usage = "Uso: chopux-blood [--auto] [--json] [--skills] [--no-local] [--cache FILE] [--save-snapshot FILE] [--diff FILE] [--fail-on-conflict] [--fail-on-drift] [--fail-on-diff] [-h|--help] [--] [RAÍZ...]"
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Tty.Live } {
+        let usage = "Uso: chopux-blood [--auto] [--json|--tui] [--skills] [--no-local] [--cache FILE] [--save-snapshot FILE] [--diff FILE] [--fail-on-conflict] [--fail-on-drift] [--fail-on-diff] [-h|--help] [--] [RAÍZ...]"
         let pending = ""
         let cache = ""
         let snapshot = ""
@@ -19,6 +19,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let conflict = false
         let drift = false
         let changes = false
+        let interactive = false
         let as_json = false
         let automatic = false
         let details = false
@@ -46,6 +47,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 changes = true
             } else if options && a == "--" {
                 options = false
+            } else if options && a == "--tui" {
+                interactive = true
+                details = true
             } else if options && a == "--json" {
                 as_json = true
             } else if options && a == "--auto" {
@@ -66,6 +70,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         }
         if !pending.is_empty() || (changes && diff_path.is_empty()) {
             std.sys.Stdio.eprintln(usage)
+            return 2u8
+        }
+        if interactive && as_json {
+            std.sys.Stdio.eprintln("--tui y --json son incompatibles")
             return 2u8
         }
         let previous: Option<ScanReport> = .None
@@ -97,6 +105,11 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                     return 2u8
                 }
             }
+        }
+        if interactive {
+            let code = tui_run(report, roots, issues, cache)
+            if code != 0 { return code }
+            return ci_exit(report, conflict, drift, changes)
         }
         if !details { report.skills = [] }
         let text = if as_json {
