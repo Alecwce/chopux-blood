@@ -1,0 +1,176 @@
+namespace chopux_blood
+
+@derive(std.Json)
+pub struct SkillEntry {
+    name: str,
+    description: str,
+    agent: str,
+    path: str,
+    format: str,
+    invocation_mode: str,
+    invocation_source: str,
+    globs: str,
+    always_apply: str,
+    physical_id: str,
+}
+
+@derive(std.Json)
+pub struct SkillConflict {
+    name: str,
+    invocation_mismatch: bool,
+    invocation_modes: Vec<str>,
+    copies: u64,
+    extra: u64,
+    severity: str,
+    agents: Vec<str>,
+    paths: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct SharedSkill {
+    name: str,
+    agents: Vec<str>,
+    paths: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ScanIssue {
+    kind: str,
+    path: str,
+    detail: str,
+}
+
+@derive(std.Json)
+pub struct ScanReport {
+    engine: str,
+    discovered_agents: Vec<str>,
+    user_invoked_count: u64,
+    model_invoked_count: u64,
+    invocation_mismatches_count: u64,
+    skills: Vec<SkillEntry>,
+    roots_scanned: u64,
+    skills_found: u64,
+    unique_names: u64,
+    conflicts_count: u64,
+    conflicts: Vec<SkillConflict>,
+    shared_count: u64,
+    shared: Vec<SharedSkill>,
+    issues_count: u64,
+    issues: Vec<ScanIssue>,
+}
+
+fn extra_count(copies: u64) -> u64 {
+    if copies > 1u64 { copies - 1u64 } else { 0u64 }
+}
+
+fn classify(extra: u64) -> str {
+    if extra == 0u64 {
+        "ok"
+    } else if extra == 1u64 {
+        "revisar"
+    } else {
+        "critico"
+    }
+}
+
+fn build_report(roots_count: u64, skills: Vec<SkillEntry>, issues: Vec<ScanIssue>, discovered: Vec<str>, details: bool) -> ScanReport {
+    let users = 0u64
+    let mismatches = 0u64
+    let groups = Map.new<str, Vec<u64>>()
+    for i in 0..skills.len() {
+        if skills[i].invocation_mode == "user-invoked" { users += 1 }
+        let key = skills[i].name
+        let indices = groups.remove(key).unwrap_or(Vec.new<u64>())
+        indices.push(i)
+        groups.insert(key.clone(), indices)
+    }
+    let names = Vec.new<str>()
+    for k in groups.keys_view() { names.push(k.clone()) }
+    names.sort()
+    let conflicts = Vec.new<SkillConflict>()
+    let shared = Vec.new<SharedSkill>()
+    for name in names {
+        if groups.get_view(name) is .Some(indices) {
+            let modes = Vec.new<str>()
+            let ids = Set.new<str>()
+            let labels = Set.new<str>()
+            let files = Set.new<str>()
+            let agents = Vec.new<str>()
+            let paths = Vec.new<str>()
+            for i in indices {
+                let s = skills[i]
+                if !modes.contains(s.invocation_mode) { modes.push(s.invocation_mode.clone()) }
+                ids.insert(s.physical_id.clone())
+                if labels.insert(s.agent.clone()) { agents.push(s.agent.clone()) }
+                if files.insert(s.path.clone()) { paths.push(s.path.clone()) }
+            }
+            agents.sort()
+            paths.sort()
+            let copies = ids.len()
+            if copies > 1 {
+                modes.sort()
+                if modes.len() > 1 { mismatches += 1 }
+                let extra = extra_count(copies)
+                conflicts.push(SkillConflict {
+                    name: name.clone(), copies: copies, extra: extra,
+                    invocation_mismatch: modes.len() > 1, invocation_modes: modes,
+                    severity: classify(extra), agents: agents, paths: paths,
+                })
+            } else if agents.len() > 1 {
+                shared.push(SharedSkill { name: name.clone(), agents: agents, paths: paths })
+            }
+        }
+    }
+    ScanReport {
+        engine: "chopux-blood-0.2.0",
+        discovered_agents: discovered.clone(), user_invoked_count: users,
+        model_invoked_count: skills.len() - users, invocation_mismatches_count: mismatches,
+        skills: if details { skills.clone() } else { Vec.new<SkillEntry>() }, roots_scanned: roots_count,
+        skills_found: skills.len(), unique_names: names.len(),
+        conflicts_count: conflicts.len(), conflicts: conflicts,
+        shared_count: shared.len(), shared: shared,
+        issues_count: issues.len(), issues: issues.clone(),
+    }
+}
+
+fn sanitized(s: str) -> str fails { std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        // C1 controls use two bytes in UTF-8.
+        if b == 194 && i < s.len() && s.byte(i) < 160 {
+            buf.push_byte(63u8)
+            i += 1
+            continue
+        }
+        buf.push_byte(if b < 32 || b == 127 { 63u8 } else { b })
+    }
+    buf.to_str()?
+}
+
+fn format_human(report: ScanReport) -> str fails { std.Malformed } {
+    let out = "chopux-blood 0.2.0 (Blood 0.0.25)\n"
+    out.push("roots=${report.roots_scanned} skills=${report.skills_found} unique=${report.unique_names}")
+    out.push(" conflicts=${report.conflicts_count} shared=${report.shared_count} issues=${report.issues_count}\n")
+    out.push("user=${report.user_invoked_count} model=${report.model_invoked_count} mismatches=${report.invocation_mismatches_count}\n")
+    for skill in report.skills {
+        out.push("[${sanitized(skill.invocation_mode)?}] ${sanitized(skill.name)?} ${sanitized(skill.path)?}\n")
+    }
+    for c in report.conflicts {
+        out.push("[${sanitized(c.severity)?}] ")
+        if c.invocation_mismatch { out.push("[invocation mismatch] ") }
+        out.push(sanitized(c.name)?)
+        out.push(" (copies=${c.copies}, extra=${c.extra})\n")
+        for p in c.paths { out.push("  ${sanitized(p)?}\n") }
+    }
+    for s in report.shared {
+        out.push("[shared] ${sanitized(s.name)?}\n")
+        for p in s.paths { out.push("  ${sanitized(p)?}\n") }
+    }
+    for i in report.issues {
+        out.push("[${sanitized(i.kind)?}] ${sanitized(i.path)?}: ${sanitized(i.detail)?}\n")
+    }
+    out
+}

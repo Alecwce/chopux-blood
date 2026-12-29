@@ -1,0 +1,261 @@
+namespace chopux_blood
+
+test "parse frontmatter ok" {
+    let md = "---\nname: \"review-code\"\ndescription: 'Checks diffs'\n---\n# Body\n"
+    let meta = parse_frontmatter(md)
+    assert meta.name == "review-code"
+    assert meta.description == "Checks diffs"
+}
+
+test "parse malformed returns empty" {
+    let meta = parse_frontmatter("# no frontmatter here\n")
+    assert meta.name == ""
+    assert meta.description == ""
+}
+
+fn example(name: str, agent: str, path: str) -> SkillEntry {
+    SkillEntry {
+        name: name.clone(), description: "", agent: agent.clone(), path: path.clone(),
+        format: "md", invocation_mode: "model-invoked", invocation_source: "default",
+        globs: "", always_apply: "", physical_id: path.clone(),
+    }
+}
+
+test "build report conflicts sorted" {
+    let skills = Vec.new<SkillEntry>()
+    skills.push(example("review", "opencode", "a"))
+    skills.push(example("deploy", "claude", "b"))
+    skills.push(example("review", "claude", "c"))
+    skills.push(example("format", "gemini", "d"))
+    skills.push(example("deploy", "codex", "e"))
+    skills.push(example("review", "codex", "f"))
+    let r = build_report(3u64, skills, [], [], false)
+    assert r.skills_found == 6u64
+    assert r.unique_names == 3u64
+    assert r.conflicts_count == 2u64
+    assert r.conflicts[0].name == "deploy"
+    assert r.conflicts[0].severity == "revisar"
+    assert r.conflicts[1].name == "review"
+    assert r.conflicts[1].severity == "critico"
+}
+
+test "duplicate canonical root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.write_text("/a/SKILL.md", "body")?
+        std.sys.Fs.symlink("/a", "/alias")?
+        let r = scan_roots(["/a", "/a", "/alias"])
+        assert r.roots_scanned == 1
+        assert r.skills_found == 1
+        assert r.conflicts_count == 0
+        assert r.issues_count == 0
+    }
+}
+
+test "shared file across agents" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.gemini/skills")?
+        std.sys.Fs.make_dir_all("/.codex/skills")?
+        std.sys.write_text("/source", "---\nname: review\n---\n")?
+        std.sys.Fs.symlink("/source", "/.gemini/skills/SKILL.md")?
+        std.sys.Fs.symlink("/source", "/.codex/skills/SKILL.md")?
+        let r = scan_roots(["/.gemini/skills", "/.codex/skills"])
+        assert r.conflicts_count == 0
+        assert r.shared_count == 1
+        assert r.shared[0].agents[0] == "antigravity"
+        assert r.shared[0].agents[1] == "codex"
+        assert r.shared[0].paths.len() == 1
+    }
+}
+
+test "distinct files with same name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/review")?
+        std.sys.Fs.make_dir_all("/b/review")?
+        std.sys.write_text("/a/review/SKILL.md", "a")?
+        std.sys.write_text("/b/review/SKILL.md", "b")?
+        let r = scan_roots(["/a", "/b"])
+        assert r.conflicts_count == 1
+        assert r.conflicts[0].copies == 2
+        assert r.conflicts[0].paths.len() == 2
+    }
+}
+
+test "cycles and nested skill boundaries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/sub/review/ignored")?
+        std.sys.Fs.symlink("/a", "/a/sub/back")?
+        std.sys.write_text("/a/sub/review/SKILL.md", "a")?
+        std.sys.write_text("/a/sub/review/ignored/SKILL.md", "b")?
+        let r = scan_roots(["/a"])
+        assert r.skills_found == 1
+        assert r.issues_count == 0
+    }
+}
+
+test "broken link and missing root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.symlink("/missing", "/a/SKILL.md")?
+        let r = scan_roots(["/a", "/missing"])
+        assert r.roots_scanned == 1
+        assert r.issues_count == 2
+        assert r.issues[0].path == "/a/SKILL.md"
+        assert r.issues[1].path == "/missing"
+    }
+}
+
+test "human output sanitizes controls" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b")?
+        let md = "---\nname: bad\x1b[31m\x7f\tname\n---\n"
+        std.sys.write_text("/a/SKILL.md", md)?
+        std.sys.write_text("/b/SKILL.md", md)?
+        let output = format_human(scan_roots(["/a", "/b", "/bad\npath"]))?
+        assert output.contains("bad?[31m??name")
+        assert output.contains("/bad?path")
+    }
+}
+
+test "invalid UTF-8 and depth limit are reported" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/1/2/3/4/5/6/7")?
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.Fs.write("/b/SKILL.md", b"\xff")?
+        let r = scan_roots(["/a", "/b"])
+        assert r.issues_count == 2
+        assert r.issues[0].kind == "max_depth"
+        assert r.issues[1].kind == "malformed"
+    }
+}
+
+fn scan_roots(paths: Vec<str>) -> ScanReport needs { std.sys.Fs } {
+    let roots = Vec.new<DiscoveredRoot>()
+    for path in paths { roots.push(explicit_root(path)) }
+    scan(roots, [], true)
+}
+
+test "BOM CRLF folded and literal blocks" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.write_text("/a/SKILL.md", "﻿---\r\nname: >-\r\n  first\r\n  second\r\ndescription: |\r\n  a\r\n  ---\r\n  b\r\n...\r\nbody")?
+        let r = scan_roots(["/a"])
+        assert r.skills[0].name == "first second"
+        assert r.skills[0].description == "a\n---\nb\n"
+    }
+}
+
+test "escaped YAML comments nested keys and missing delimiter" {
+    let meta = parse_frontmatter("---\nname: C# # comment\ndescription: \"a\\\"b\\\\c\\n\\t\\r\" # comment\nmetadata:\n  name: ignored\n  description: ignored\n---")
+    assert meta.name == "C#"
+    assert meta.description == "a\"b\\c\n\t\r"
+    assert scalar("'don''t # strip'") == "don't # strip"
+    assert scalar("https://example.org/#abc\t# comment") == "https://example.org/#abc"
+    let plain = parse_frontmatter("---\nname: ignored\nuser_invoked: true\n# /command")
+    assert plain.name == ""
+    assert plain.invocation_source == "slash-heading"
+}
+
+test "cursor rules retain globs and alwaysApply" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.cursor/rules")?
+        std.sys.write_text("/.cursor/rules/types.mdc", "---\nglobs: **/*.ts, **/*.tsx\nalwaysApply: false\n---")?
+        let r = scan_roots(["/.cursor/rules"])
+        assert r.skills[0].name == "types"
+        assert r.skills[0].format == "mdc"
+        assert r.skills[0].globs == "**/*.ts, **/*.tsx"
+        assert r.skills[0].always_apply == "false"
+    }
+}
+
+test "invocation sources and interface description" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/agents")?
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.write_text("/a/SKILL.md", "# A")?
+        std.sys.write_text("/a/agents/openai.yaml", "interface:\n  short_description: Hello\npolicy:\n  allow_implicit_invocation: false")?
+        std.sys.write_text("/b/run.md", "# /run\nRun it")?
+        std.sys.write_text("/c/SKILL.md", "---\npolicy:\n  allow-implicit-invocation: false\n---")?
+        let r = scan_roots(["/a", "/b", "/c"])
+        assert r.user_invoked_count == 3
+        assert r.skills[0].invocation_source == "openai-yaml"
+        assert r.skills[0].description == "Hello"
+        assert r.skills[1].invocation_source == "slash-heading"
+        assert r.skills[1].description == "Run it"
+        assert r.skills[2].invocation_source == "frontmatter"
+        assert r.issues_count == 0
+    }
+}
+
+test "invocation mismatch between agents" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.claude/agents")?
+        std.sys.Fs.make_dir_all("/.codex/agents")?
+        std.sys.write_text("/.claude/agents/test.md", "---\ndisable-model-invocation: true\n---")?
+        std.sys.write_text("/.codex/agents/test.md", "body")?
+        let r = scan_roots(["/.claude/agents", "/.codex/agents"])
+        assert r.model_invoked_count == 1
+        assert r.user_invoked_count == 1
+        assert r.invocation_mismatches_count == 1
+        assert r.conflicts[0].invocation_mismatch
+        assert r.conflicts[0].invocation_modes.len() == 2
+        assert r.conflicts[0].agents[0] == "claude-code"
+    }
+}
+
+test "standalone markdown excludes docs and noise but includes system" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/.system/review")?
+        std.sys.Fs.make_dir_all("/a/scripts")?
+        std.sys.write_text("/a/.system/review/SKILL.md", "body")?
+        std.sys.write_text("/a/.system/review/extra.md", "body")?
+        std.sys.write_text("/a/scripts/ignored.md", "body")?
+        std.sys.write_text("/a/README.md", "body")?
+        std.sys.write_text("/a/AGENTS.md", "body")?
+        std.sys.write_text("/a/real.md", "body")?
+        let r = scan_roots(["/a"])
+        assert r.skills_found == 2
+        assert r.unique_names == 2
+    }
+}
+
+test "discovery skips absent families and supports local opt out" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.codex/skills")?
+        std.sys.Fs.make_dir_all("/work/.skills")?
+        let home: Option<str> = .Some("/home")
+        let cwd: Option<str> = .Some("/work")
+        let found = discover_roots(home, cwd, true)
+        assert found.1.is_empty()
+        assert found.0.len() == 2
+        assert found.0[0].agent == "codex"
+        assert found.0[1].agent == "local"
+        let global = discover_roots(home, cwd, false)
+        assert global.0.len() == 1
+    }
+}
+
+test "discovery reports dangling symlink and non directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.claude")?
+        std.sys.Fs.symlink("/missing", "/home/.claude/skills")?
+        std.sys.write_text("/home/.claude/agents", "file")?
+        let home: Option<str> = .Some("/home")
+        let cwd: Option<str> = .None
+        let found = discover_roots(home, cwd, false)
+        assert found.1.len() == 2
+        assert found.0.is_empty()
+    }
+}
+
+test "absent home and cwd are silent" {
+    provide { std.sys.MemFs } {
+        let home: Option<str> = .Some("/missing")
+        let cwd: Option<str> = .None
+        let found = discover_roots(home, cwd, true)
+        assert found.0.is_empty()
+        assert found.1.is_empty()
+    }
+}

@@ -1,0 +1,191 @@
+namespace chopux_blood
+
+struct Metadata {
+    name: str,
+    description: str,
+    globs: str,
+    always_apply: str,
+    invocation_mode: str,
+    invocation_source: str,
+}
+
+fn slice(s: str, start: u64, end: u64) -> str {
+    let part: view str = s[start..end]
+    part.to_owned()
+}
+
+fn normalized(raw: str) -> Vec<str> {
+    let text = if raw.starts_with("﻿") { slice(raw, 3, raw.len()) } else { raw.clone() }
+    let lines = Vec.new<str>()
+    for line in text.lines() {
+        if line.ends_with("\r") { lines.push(slice(line, 0, line.len() - 1)) }
+        else { lines.push(line.clone()) }
+    }
+    lines
+}
+
+fn scalar(s: str) -> str {
+    if s.is_empty() { return "" }
+    let quote = s.byte(0)
+    if quote != 34 && quote != 39 {
+        for i in 0..s.len() {
+            if s.byte(i) == 35 && (i == 0 || s.byte(i - 1) == 32 || s.byte(i - 1) == 9) {
+                return slice(s, 0, i).trim()
+            }
+        }
+        return s.clone()
+    }
+    let out = ""
+    let start = 1u64
+    let i = 1u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == quote {
+            out.push(slice(s, start, i))
+            if quote != 39 || i + 1 >= s.len() || s.byte(i + 1) != 39 { return out }
+            out.push("'")
+            i += 2
+            start = i
+        } else if quote == 34 && b == 92 && i + 1 < s.len() {
+            out.push(slice(s, start, i))
+            let c = s.byte(i + 1)
+            if c == 110 { out.push("\n") }
+            else if c == 116 { out.push("\t") }
+            else if c == 114 { out.push("\r") }
+            else if c == 34 || c == 92 { out.push(slice(s, i + 1, i + 2)) }
+            else { out.push("\\"); i += 1; start = i; continue }
+            i += 2
+            start = i
+        } else { i += 1 }
+    }
+    s.clone()
+}
+
+fn indent(line: str) -> u64 {
+    for i in 0..line.len() {
+        if line.byte(i) != 32 && line.byte(i) != 9 { return i }
+    }
+    line.len()
+}
+
+fn block(lines: Vec<str>, first: u64, end: u64, level: u64, style: str) -> (str, u64) {
+    let out = ""
+    let width = 0u64
+    let blanks = 0u64
+    let i = first
+    let deeper = false
+    while i < end {
+        let line = lines[i]
+        let spaces = indent(line)
+        if spaces == line.len() {
+            blanks += 1
+            i += 1
+            continue
+        }
+        if spaces <= level || spaces < width { break }
+        if width == 0 { width = spaces }
+        else if style.starts_with(">") && !deeper && spaces == width {
+            if blanks == 0 { out.push(" ") }
+        } else { out.push("\n") }
+        for j in 0..blanks { out.push("\n") }
+        blanks = 0
+        deeper = spaces > width
+        out.push(slice(line, width, line.len()))
+        i += 1
+    }
+    if width > 0 && !style.ends_with("-") { out.push("\n") }
+    if style.ends_with("+") {
+        for j in 0..blanks { out.push("\n") }
+    }
+    (out, i)
+}
+
+fn restrict_invocation(mut meta: Metadata, source: str) {
+    if meta.invocation_source != "frontmatter" {
+        meta.invocation_mode = "user-invoked"
+        meta.invocation_source = source.clone()
+    }
+}
+
+fn yaml_fields(lines: Vec<str>, first: u64, end: u64, side: bool, mut meta: Metadata) {
+    let section = ""
+    let child_level = 0u64
+    let i = first
+    while i < end {
+        let line = lines[i]
+        i += 1
+        let level = indent(line)
+        if line.trim().starts_with("#") || level == line.len() { continue }
+        if level == 0 {
+            section = ""
+            child_level = 0
+        } else {
+            if section.is_empty() { continue }
+            if child_level == 0 { child_level = level }
+            if level != child_level { continue }
+        }
+        let split = level
+        while split < line.len() && line.byte(split) != 58 { split += 1 }
+        if split == line.len() { continue }
+        let key = slice(line, level, split).trim()
+        let raw = slice(line, split + 1, line.len()).trim()
+        let value = scalar(raw)
+        if level == 0 && value.is_empty() && (key == "policy" || (side && key == "interface")) {
+            section = key.clone()
+            continue
+        }
+        if (raw.starts_with("|") || raw.starts_with(">")) && value.len() <= 2 {
+            let result = block(lines, i, end, level, value)
+            value = result.0
+            i = result.1
+        }
+        if section == "interface" {
+            if key == "short_description" && meta.description.is_empty() { meta.description = value.clone() }
+            continue
+        }
+        if (key == "allow_implicit_invocation" || key == "allow-implicit-invocation") && value == "false" {
+            restrict_invocation(mut meta, if side { "openai-yaml" } else { "frontmatter" })
+        }
+        if side || level > 0 { continue }
+        if key == "name" { meta.name = value.clone() }
+        else if key == "description" { meta.description = value.clone() }
+        else if key == "globs" { meta.globs = value.clone() }
+        else if (key == "alwaysApply" || key == "always_apply") && (value == "true" || value == "false") {
+            meta.always_apply = value.clone()
+        } else if value == "true" && (key == "disable-model-invocation" || key == "disable_model_invocation" || key == "user-invoked" || key == "user_invoked") {
+            restrict_invocation(mut meta, "frontmatter")
+        }
+    }
+}
+
+fn apply_openai(raw: str, mut meta: Metadata) {
+    let lines = normalized(raw)
+    yaml_fields(lines, 0, lines.len(), true, mut meta)
+}
+
+fn parse_frontmatter(raw: str) -> Metadata {
+    let meta = Metadata { name: "", description: "", globs: "", always_apply: "", invocation_mode: "model-invoked", invocation_source: "default" }
+    let lines = normalized(raw)
+    if lines.len() > 0 && lines[0].trim() == "---" {
+        for i in 1..lines.len() {
+            let line = lines[i]
+            if indent(line) == 0 && (line.trim() == "---" || line.trim() == "...") {
+                yaml_fields(lines, 1, i, false, mut meta)
+                return meta
+            }
+        }
+    }
+    let heading = false
+    for line in lines {
+        let t = line.trim()
+        if t.starts_with("# ") {
+            if !heading && slice(t, 2, t.len()).trim().starts_with("/") {
+                restrict_invocation(mut meta, "slash-heading")
+            }
+            heading = true
+        } else if !t.is_empty() && meta.description.is_empty() {
+            meta.description = t.clone()
+        }
+    }
+    meta
+}

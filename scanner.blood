@@ -1,0 +1,198 @@
+namespace chopux_blood
+
+const MAX_DEPTH: u64 = 6
+const MAX_FILES: u64 = 5000
+const MAX_SKILL_BYTES: u64 = 1048576
+
+struct Scan {
+    skills: Vec<SkillEntry>,
+    issues: Vec<ScanIssue>,
+    entries: u64,
+}
+
+fn issue(mut scan: Scan, kind: str, path: str, detail: str) {
+    scan.issues.push(ScanIssue { kind: kind.clone(), path: path.clone(), detail: detail.clone() })
+}
+
+
+struct Source {
+    text: str,
+    id: str,
+    path: str,
+}
+
+fn read_source(fd: std.os.Fd, path: str, mut scan: Scan) -> Option<Source> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != std.sys.FileKind.File {
+        issue(mut scan, "not_file", path, "Expected a regular file")
+        return .None
+    }
+    let buf = std.bytes.Bytes.new()
+    if st.len <= MAX_SKILL_BYTES {
+        while buf.len() <= MAX_SKILL_BYTES {
+            let remaining = MAX_SKILL_BYTES + 1 - buf.len()
+            if std.sys.Fs.read_some_max(fd, mut buf, remaining)? == 0 { break }
+        }
+    }
+    if st.len > MAX_SKILL_BYTES || buf.len() > MAX_SKILL_BYTES {
+        issue(mut scan, "too_large", path, "File exceeds 1048576 bytes")
+        return .None
+    }
+    let physical_id = if st.file_id() is .Some(id) {
+        "id:${id.dev}:${id.high}:${id.low}"
+    } else { "path:$path" }
+    .Some(Source { text: buf.to_str()?, id: physical_id, path: path.clone() })
+}
+
+fn load(file: str, mut scan: Scan) -> Option<Source> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.sys.Fs.resolve(file)?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    let result: Option<Source> = .None
+    try { result = read_source(fd, path, mut scan)? } catch {
+        std.sys.IoError { .. } => issue(mut scan, "io", path, "Cannot stat or read file")
+        std.Malformed { .. } => issue(mut scan, "malformed", path, "Invalid UTF-8")
+    }
+    try { std.sys.Fs.close(move fd)? } catch {
+        std.sys.IoError { .. } => issue(mut scan, "io", path, "Cannot close file")
+    }
+    return result
+}
+
+fn process(dir: str, leaf: str, agent: str, mut scan: Scan) needs { std.sys.Fs } {
+    let file = std.path.join(dir, leaf)
+    let source: Option<Source> = try { load(file, mut scan)? } catch {
+        std.sys.IoError { .. } => {
+            issue(mut scan, "io", file, "Cannot resolve or open file")
+            return
+        }
+    }
+    if source is .Some(src) {
+        let meta = parse_frontmatter(src.text)
+        let skill = leaf == "SKILL.md"
+        let format = if skill { "SKILL.md" } else if leaf.ends_with(".mdc") { "mdc" } else { "md" }
+        if skill {
+            let side = std.path.join(dir, "agents/openai.yaml")
+            try {
+                if optional_path(dir, "agents/openai.yaml") {
+                    let yaml: Option<Source> = load(side, mut scan)?
+                    if yaml is .Some(data) { apply_openai(data.text, mut meta) }
+                }
+            } catch {
+                std.sys.IoError { .. } => issue(mut scan, "io", side, "Cannot read policy")
+            }
+        }
+        if meta.name.is_empty() {
+            if skill {
+                let parts = dir.split("/")
+                meta.name = parts[parts.len() - 1].clone()
+            } else {
+                meta.name = slice(leaf, 0, leaf.len() - format.len() - 1)
+            }
+        }
+        scan.skills.push(SkillEntry {
+            name: meta.name, description: meta.description, agent: agent.clone(),
+            path: src.path.clone(), physical_id: src.id.clone(), format: format,
+            invocation_mode: meta.invocation_mode, invocation_source: meta.invocation_source,
+            globs: meta.globs, always_apply: meta.always_apply,
+        })
+    }
+}
+
+fn ignored(name: str) -> bool {
+    let noise: Vec<str> = [".git", ".hg", ".svn", ".venv", ".cache", ".blood", ".next", ".astro", "node_modules", "target", "dist", "build", "__pycache__", "assets", "scripts", "references", "sidecars", "hooks", "lib", "policies"]
+    noise.contains(name)
+}
+
+fn standalone(name: str) -> bool {
+    if name.ends_with(".mdc") { return true }
+    if !name.ends_with(".md") { return false }
+    let docs: Vec<str> = ["readme.md", "changelog.md", "license.md", "contributing.md", "code_of_conduct.md", "security.md", "agents.md", "claude.md", "todo.md", "notes.md"]
+    !docs.contains(name.lower())
+}
+
+fn walk(dir: str, agent: str, depth: u64, mut visited: Set<str>, mut scan: Scan) needs { std.sys.Fs } {
+    if !visited.insert(dir.clone()) { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            issue(mut scan, "io", dir, "Cannot list directory")
+            return
+        }
+    }
+    for entry in entries {
+        if scan.entries >= MAX_FILES {
+            issue(mut scan, "max_files", dir, "Entry limit reached")
+            scan.entries = MAX_FILES + 1
+            return
+        }
+        scan.entries += 1
+        if entry.name == "SKILL.md" {
+            process(dir, entry.name, agent, mut scan)
+            return
+        }
+    }
+    for entry in entries {
+        if ignored(entry.name) { continue }
+        let child = std.path.join(dir, entry.name)
+        if entry.kind != std.sys.FileKind.Dir && entry.kind != std.sys.FileKind.Symlink {
+            if standalone(entry.name) { process(dir, entry.name, agent, mut scan) }
+            continue
+        }
+        if scan.entries > MAX_FILES { return }
+        let canonical = try { std.sys.Fs.resolve(child)? } catch {
+            std.sys.IoError { .. } => {
+                issue(mut scan, "io", child, "Cannot resolve entry")
+                continue
+            }
+        }
+        if visited.contains(canonical) { continue }
+        let st = try { std.sys.Fs.stat(canonical)? } catch {
+            std.sys.IoError { .. } => {
+                issue(mut scan, "io", child, "Cannot stat entry")
+                continue
+            }
+        }
+        if st.kind != std.sys.FileKind.Dir {
+            if standalone(entry.name) { process(dir, entry.name, agent, mut scan) }
+            continue
+        }
+        if depth >= MAX_DEPTH {
+            issue(mut scan, "max_depth", child, "Depth limit reached")
+            continue
+        }
+        walk(canonical, agent, depth + 1, mut visited, mut scan)
+    }
+}
+
+fn scan(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool) -> ScanReport needs { std.sys.Fs } {
+    let agents = Vec.new<str>()
+    let scan = Scan { skills: [], issues: issues.clone(), entries: 0 }
+    let seen = Set.new<str>()
+    for candidate in roots {
+        let root = candidate.path
+        let canonical = try { std.sys.Fs.resolve(root)? } catch {
+            std.sys.IoError { .. } => {
+                issue(mut scan, "io", root, "Cannot resolve root")
+                continue
+            }
+        }
+        if seen.contains(canonical) { continue }
+        // resolve can return a normalized path even when the leaf is missing.
+        let st = try { std.sys.Fs.stat(canonical)? } catch {
+            std.sys.IoError { .. } => {
+                issue(mut scan, "io", root, "Cannot stat root")
+                continue
+            }
+        }
+        if st.kind != std.sys.FileKind.Dir {
+            issue(mut scan, "not_dir", root, "Expected a directory")
+            continue
+        }
+        seen.insert(canonical.clone())
+        let visited = Set.new<str>()
+        if !agents.contains(candidate.agent) { agents.push(candidate.agent.clone()) }
+        walk(canonical, candidate.agent, 0, mut visited, mut scan)
+        if scan.entries > MAX_FILES { break }
+    }
+    agents.sort()
+    build_report(seen.len(), scan.skills, scan.issues, agents, details)
+}

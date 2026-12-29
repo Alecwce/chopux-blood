@@ -1,0 +1,112 @@
+namespace chopux_blood
+
+struct DiscoveredRoot {
+    path: str,
+    agent: str,
+}
+
+fn explicit_root(path: str) -> DiscoveredRoot {
+    DiscoveredRoot { path: path.clone(), agent: detect_agent_from_path(path) }
+}
+
+fn detect_agent_from_path(path: str) -> str {
+    let full = "/$path/"
+    if full.contains("/.agents/") { return "global" }
+    if full.contains("/.claude/") { return "claude-code" }
+    if full.contains("/.cursor/") { return "cursor" }
+    if full.contains("/.codex/") { return "codex" }
+    if full.contains("/.codeium/windsurf/") { return "windsurf" }
+    if full.contains("/.windsurf/") { return "windsurf" }
+    if full.contains("/.config/amp/") { return "amp" }
+    if full.contains("/.gemini/") { return "antigravity" }
+    if full.contains("/.config/opencode/") { return "opencode" }
+    let parent = ""
+    let last = ""
+    for p in path.split("/") {
+        if !p.is_empty() {
+            parent = last.clone()
+            last = p.clone()
+        }
+    }
+    if !parent.is_empty() && (last == "skills" || last == "rules" || last == "agents" || last == "plugins") {
+        return "$parent/$last"
+    }
+    if last.is_empty() { path.clone() } else { last }
+}
+
+
+fn discover_roots(home: Option<str>, cwd: Option<str>, include_local: bool) -> (Vec<DiscoveredRoot>, Vec<ScanIssue>) needs { std.sys.Fs } {
+    let roots = Vec.new<DiscoveredRoot>()
+    let issues = Vec.new<ScanIssue>()
+    if home is .Some(base) {
+        probe(base, ".agents/skills", "global", mut roots, mut issues)
+        probe(base, ".claude/skills", "claude-code", mut roots, mut issues)
+        probe(base, ".claude/agents", "claude-code", mut roots, mut issues)
+        probe(base, ".cursor/skills", "cursor", mut roots, mut issues)
+        probe(base, ".cursor/rules", "cursor", mut roots, mut issues)
+        probe(base, ".cursor/agents", "cursor", mut roots, mut issues)
+        probe(base, ".codex/skills", "codex", mut roots, mut issues)
+        probe(base, ".codex/agents", "codex", mut roots, mut issues)
+        probe(base, ".codeium/windsurf/memories", "windsurf", mut roots, mut issues)
+        probe(base, ".windsurf/rules", "windsurf", mut roots, mut issues)
+        probe(base, ".config/amp/skills", "amp", mut roots, mut issues)
+        probe(base, ".gemini/skills", "antigravity", mut roots, mut issues)
+        probe(base, ".gemini/antigravity-cli/skills", "antigravity", mut roots, mut issues)
+        probe(base, ".gemini/config/plugins", "antigravity", mut roots, mut issues)
+        probe(base, ".config/opencode/skills", "opencode", mut roots, mut issues)
+        probe(base, ".config/opencode/agents", "opencode", mut roots, mut issues)
+    }
+    if include_local {
+        if cwd is .Some(base) {
+            probe(base, "skills", "local", mut roots, mut issues)
+            probe(base, ".skills", "local", mut roots, mut issues)
+        }
+    }
+    (roots, issues)
+}
+
+// A dangling symlink also returns NotFound, but still has a directory entry.
+fn optional_path(base: str, relative: str) -> bool needs { std.sys.Fs } {
+    if base.is_empty() { return false }
+    let parent = base.clone()
+    for part in relative.split("/") {
+        let path = std.path.join(parent, part)
+        try {
+            let canonical = std.sys.Fs.resolve(path)?
+            let st = std.sys.Fs.stat(canonical)?
+            if st.kind != std.sys.FileKind.Dir { return true }
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != std.sys.IoKind.NotFound { return true }
+                let entries = try { std.sys.Fs.list(parent)? } catch {
+                    std.sys.IoError { kind: reason, .. } => {
+                        if reason == std.sys.IoKind.NotFound { return false }
+                        return true
+                    }
+                }
+                for entry in entries {
+                    if entry.name == part { return true }
+                }
+                return false
+            }
+        }
+        parent = path
+    }
+    true
+}
+
+fn probe(base: str, relative: str, agent: str, mut roots: Vec<DiscoveredRoot>, mut issues: Vec<ScanIssue>) needs { std.sys.Fs } {
+    let path = std.path.join(base, relative)
+    try {
+        if !optional_path(base, relative) { return }
+        let canonical = std.sys.Fs.resolve(path)?
+        let st = std.sys.Fs.stat(canonical)?
+        if st.kind == std.sys.FileKind.Dir {
+            roots.push(DiscoveredRoot { path: path.clone(), agent: agent.clone() })
+        } else {
+            issues.push(ScanIssue { kind: "not_dir", path: path.clone(), detail: "Expected a directory" })
+        }
+    } catch {
+        std.sys.IoError { .. } => issues.push(ScanIssue { kind: "io", path: path.clone(), detail: "Cannot inspect root" })
+    }
+}
