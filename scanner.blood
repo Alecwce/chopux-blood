@@ -5,6 +5,7 @@ const MAX_FILES: u64 = 5000
 const MAX_SKILL_BYTES: u64 = 1048576
 
 struct Scan {
+    physical: bool,
     enabled: bool,
     previous: Map<str, CacheEntry>,
     next_cache: ScanCache,
@@ -169,12 +170,14 @@ fn walk(dir: str, agent: str, depth: u64, mut visited: Set<str>, mut scan: Scan)
         }
         scan.entries += 1
         if entry.name == "SKILL.md" {
+            if scan.physical && entry.kind != std.sys.FileKind.File { return }
             process(dir, entry.name, agent, mut scan)
             return
         }
     }
     for entry in entries {
-        if ignored_dir(entry.name) { continue }
+        if scan.physical && (entry.kind != std.sys.FileKind.Dir || entry.name == ".system" || entry.name.ends_with(".chopux-bak")) { continue }
+        if !scan.physical && ignored_dir(entry.name) { continue }
         let child = std.path.join(dir, entry.name)
         if entry.kind != std.sys.FileKind.Dir && entry.kind != std.sys.FileKind.Symlink {
             if standalone(entry.name) { process(dir, entry.name, agent, mut scan) }
@@ -211,8 +214,13 @@ fn scan(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool) -> Sc
 }
 
 fn scan_cached(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool, cache: str) -> ScanReport needs { std.sys.Fs } {
+    scan_inventory(roots, issues, details, cache, false)
+}
+
+priv fn scan_inventory(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool, cache: str, physical: bool) -> ScanReport needs { std.sys.Fs } {
     let agents = Vec.new<str>()
     let scan = Scan {
+        physical: physical,
         skills: [], issues: issues.clone(), entries: 0, enabled: !cache.is_empty(),
         previous: Map.new<str, CacheEntry>(), next_cache: ScanCache { schema_version: 1, entries: [] },
         hits: 0, misses: 0,
@@ -227,6 +235,7 @@ fn scan_cached(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool
                 continue
             }
         }
+        if physical && ("/$canonical/".contains("/.system/") || canonical.ends_with(".chopux-bak")) { continue }
         if seen.contains(canonical) { continue }
         // resolve can return a normalized path even when the leaf is missing.
         let st = try { std.sys.Fs.stat(canonical)? } catch {

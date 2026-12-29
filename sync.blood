@@ -1,0 +1,238 @@
+namespace chopux_blood
+
+@derive(std.Json)
+pub struct SyncAction {
+    kind: str, skill: str, agent: str, target: str, source: str, detail: str, applied: bool,
+}
+
+@derive(std.Json)
+pub struct SyncReport {
+    schema_version: u64, engine: str, mode: str, dry_run: bool, hub: str, targets: Vec<str>,
+    planned_count: u64, applied_count: u64, skipped_count: u64, errors_count: u64,
+    actions: Vec<SyncAction>, issues: Vec<ScanIssue>,
+}
+
+fn digest_fd(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != std.sys.FileKind.File { return "" }
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some_max(fd, mut buf, 65536)? > 0 {
+        if buf.len() > st.len { return "" }
+    }
+    if buf.len() != st.len { return "" }
+    std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+}
+
+fn digest_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    let hash = try { digest_fd(fd)? } catch {
+        std.sys.IoError { .. } => "read_error"
+    }
+    std.sys.Fs.close(move fd)?
+    if hash == "read_error" { return "" }
+    hash
+}
+
+fn equal_tree(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let left = std.sys.Fs.list(a)?
+    let right = std.sys.Fs.list(b)?
+    if left.len() != right.len() { return false }
+    for x in left {
+        let matched = for y in right {
+            if x.name == y.name && x.kind == y.kind { break true }
+        } else { false }
+        if !matched { return false }
+        let p = std.path.join(a, x.name)
+        let q = std.path.join(b, x.name)
+        if x.kind == std.sys.FileKind.Dir {
+            if !equal_tree(p, q)? { return false }
+        } else if x.kind == std.sys.FileKind.File {
+            let hash = digest_file(p)?
+            if hash.is_empty() || hash != digest_file(q)? { return false }
+        } else { return false }
+    }
+    true
+}
+
+fn sync_error(mut r: SyncReport, path: str, detail: str) {
+    r.errors_count += 1
+    r.issues.push(ScanIssue { path: path.clone(), kind: "io", detail: detail.clone() })
+}
+
+fn install_link(mut r: SyncReport, mut a: SyncAction) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let backup = "${a.target}.chopux-bak"
+    let replace = a.kind == "dedupe_symlink"
+    if replace {
+        let parts = a.target.split("/")
+        let leaf = parts[parts.len()-1]
+        let parent = slice(a.target, 0, a.target.len()-leaf.len())
+        if optional_path(parent, "$leaf.chopux-bak") {
+            sync_error(mut r, backup, "Ya existe el respaldo")
+            return
+        }
+        std.sys.Fs.rename(a.target, backup)?
+    }
+    try { std.sys.Fs.symlink(a.source, a.target)? } catch {
+        std.sys.IoError { .. } => {
+            sync_error(mut r, a.target, "No se pudo crear el enlace")
+            if replace {
+                try { std.sys.Fs.rename(backup, a.target)? } catch {
+                    std.sys.IoError { .. } => sync_error(mut r, backup, "Restauración fallida, recuperar respaldo")
+                }
+            }
+            return
+        }
+    }
+    a.applied = true
+    r.applied_count += 1
+    if replace { std.sys.Fs.remove_tree(backup)? }
+}
+
+priv fn action(mut r: SyncReport, item: SyncAction) needs { std.sys.Fs } {
+    let a = item.clone()
+    if a.kind.starts_with("skipped") { r.skipped_count += 1 }
+    else {
+        r.planned_count += 1
+        if !r.dry_run {
+            try { install_link(mut r, mut a)? } catch {
+                std.sys.IoError { .. } => sync_error(mut r, a.target, "Error al renombrar o limpiar respaldo")
+            }
+        }
+    }
+    r.actions.push(a)
+}
+
+struct CanonicalSkill {
+    name: str, source: str, paths: Vec<str>,
+}
+
+fn sync_group(mut r: SyncReport, name: str, paths: Vec<str>, diverged: bool, mut keepers: Vec<CanonicalSkill>) needs { std.sys.Fs } {
+    let source = paths[0].clone()
+    for p in paths {
+        if p.starts_with("${r.hub}/") { source = p.clone(); break }
+    }
+    let unsafe_group = diverged
+    for p in paths {
+        if p == source { continue }
+        let equal = false
+        if !diverged {
+            equal = try { equal_tree(source, p)? } catch {
+                std.sys.IoError { .. } => {
+                    sync_error(mut r, p, "No se pudo verificar la carpeta")
+                    false
+                }
+            }
+        }
+        if !equal {
+            unsafe_group = true
+            action(mut r, SyncAction { kind: "skipped_diverged", skill: name.clone(), agent: detect_agent_from_path(p).clone(),
+                target: p.clone(), source: source.clone(), detail: "Contenido distinto o no verificable", applied: false })
+        }
+    }
+    if unsafe_group { return }
+    for p in paths {
+        if p != source {
+            action(mut r, SyncAction { kind: "dedupe_symlink", skill: name.clone(), agent: detect_agent_from_path(p).clone(),
+                target: p.clone(), source: source.clone(), detail: "Carpetas idénticas", applied: false })
+        }
+    }
+    keepers.push(CanonicalSkill { name: name.clone(), source: source.clone(), paths: paths.clone() })
+}
+
+fn propagate(mut r: SyncReport, keeper: CanonicalSkill, destinations: Vec<DiscoveredRoot>, mut reserved: Set<str>) needs { std.sys.Fs } {
+    let source = keeper.source
+    let name = keeper.name
+    let parts = source.split("/")
+    let folder = parts[parts.len()-1]
+    for dest in destinations {
+        let target = std.path.join(dest.path, folder)
+        if optional_path(dest.path, folder) {
+            let resolved = try { std.sys.Fs.resolve(target)? } catch {
+                std.sys.IoError { .. } => "unresolved"
+            }
+            if !keeper.paths.contains(resolved) {
+                action(mut r, SyncAction { kind: "skipped_exists", skill: name.clone(), agent: dest.agent.clone(),
+                target: target.clone(), source: source.clone(), detail: "Destino ocupado", applied: false })
+            }
+        } else if !reserved.insert(target.clone()) {
+            action(mut r, SyncAction { kind: "skipped_exists", skill: name.clone(), agent: dest.agent.clone(),
+                target: target.clone(), source: source.clone(), detail: "Destino ya previsto", applied: false })
+        } else {
+            action(mut r, SyncAction { kind: "link_skill", skill: name.clone(), agent: dest.agent.clone(),
+                target: target.clone(), source: source.clone(), detail: "Enlazar skill", applied: false })
+        }
+    }
+}
+
+struct SyncOptions { home: str, hub: str, targets: str, sources: Vec<DiscoveredRoot> }
+
+priv fn sync_plan(options: SyncOptions, mode: str, apply: bool) -> SyncReport needs { std.sys.Fs } {
+    let home = options.home
+    let custom = options.hub
+    let targets = options.targets
+    let explicit = options.sources
+    let roots = explicit.clone()
+    let destinations = Vec.new<DiscoveredRoot>()
+    let issues = Vec.new<ScanIssue>()
+    let agents = Vec.new<str>()
+    let selected = targets.split(",")
+    if !home.is_empty() {
+        for rel in [".agents/skills", ".gemini/skills", ".config/opencode/skills", ".codex/skills", ".claude/skills", ".cursor/skills", ".config/amp/skills"] {
+            let agent = detect_agent_from_path(rel)
+            let found = Vec.new<DiscoveredRoot>()
+            probe(home, rel, agent, mut found, mut issues)
+            for root in found {
+                if explicit.is_empty() { roots.push(root.clone()) }
+                if targets.is_empty() || selected.contains(agent) {
+                    destinations.push(root.clone())
+                    agents.push(agent.clone())
+                }
+            }
+        }
+    }
+    let hub = if custom.is_empty() { std.path.join(home, ".agents/skills") } else { custom.clone() }
+    if !custom.is_empty() { roots.push(explicit_root(custom)) }
+    let inventory = scan_inventory(roots, issues, true, "", true)
+    let r = SyncReport { schema_version: 1u64, engine: "chopux-blood-0.5.0", mode: mode.clone(),
+        dry_run: !apply, hub: hub.clone(), targets: agents, planned_count: 0, applied_count: 0,
+        skipped_count: 0, errors_count: inventory.issues.len(), actions: [], issues: inventory.issues.clone() }
+    if roots.is_empty() && home.is_empty() { sync_error(mut r, "HOME", "Falta HOME") }
+    if r.errors_count > 0 { return r }
+    if !custom.is_empty() || optional_path(home, ".agents/skills") {
+        r.hub = try { std.sys.Fs.resolve(hub)? } catch {
+            std.sys.IoError { .. } => hub.clone()
+        }
+    }
+    let keepers = Vec.new<CanonicalSkill>()
+    let seen = Set.new<str>()
+    for conflict in inventory.conflicts {
+        seen.insert(conflict.name.clone())
+        let paths = Vec.new<str>()
+        for file in conflict.paths {
+            paths.push(slice(file, 0, file.len()-9))
+        }
+        paths.sort()
+        sync_group(mut r, conflict.name, paths, conflict.status != "identical_copy", mut keepers)
+    }
+    if mode == "sync" {
+        for skill in inventory.skills {
+            if !seen.insert(skill.name.clone()) { continue }
+            let dir = slice(skill.path, 0, skill.path.len()-9)
+            keepers.push(CanonicalSkill { name: skill.name.clone(), source: dir.clone(), paths: [dir] })
+        }
+        let reserved = Set.new<str>()
+        for keeper in keepers { propagate(mut r, keeper, destinations, mut reserved) }
+    }
+    r
+}
+
+fn sync_text(r: SyncReport) -> str fails { std.Malformed } {
+    let label = if r.dry_run { "DRY-RUN" } else { "APPLIED" }
+    let out = "$label ${r.mode} · ${r.planned_count} previstas · ${r.applied_count} aplicadas · ${r.skipped_count} omitidas · ${r.errors_count} errores\n"
+    for a in r.actions {
+        out.push("${a.kind} ${sanitized(a.skill)?} [${sanitized(a.agent)?}] ${sanitized(a.target)?} -> ${sanitized(a.source)?} (${a.detail})\n")
+    }
+    for i in r.issues { out.push("${sanitized(i.path)?} · ${sanitized(i.detail)?}\n") }
+    if r.dry_run { out.push("Añade --apply para aplicar el plan.\n") }
+    out
+}

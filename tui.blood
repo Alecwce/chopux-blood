@@ -7,12 +7,13 @@ pub enum TuiKey {
 }
 
 pub struct TuiState {
+    notice: str,
     report: ScanReport, tab: u64, selected: u64, scroll: u64,
     filter: str, searching: bool, quit: bool, rescan: bool,
 }
 
 fn tui_state(report: ScanReport) -> TuiState {
-    TuiState { report: report.clone(), tab: 0, selected: 0, scroll: 0,
+    TuiState { notice: "", report: report.clone(), tab: 0, selected: 0, scroll: 0,
         filter: "", searching: false, quit: false, rescan: false }
 }
 
@@ -189,9 +190,9 @@ pub fn tui_render(st: TuiState, cols: u16, rows: u16) -> str fails { std.Malform
     let out = "\x1b[0m\x1b[2J\x1b[H"
     let w = cols.to_u64()
     let h = rows.to_u64()
-    if w < 24 || h < 6 { out.push("chopux-blood 0.4.0"); return out }
+    if w < 24 || h < 6 { out.push("chopux-blood 0.5.0"); return out }
     let r = st.report
-    let header = "chopux-blood 0.4.0   skills ${r.skills_found}   únicas ${r.unique_names}   divergentes ${r.diverged_count}"
+    let header = "chopux-blood 0.5.0   skills ${r.skills_found}   únicas ${r.unique_names}   divergentes ${r.diverged_count}"
     out.push("\x1b[1m${slice(header, 0, tui_cut(header,0,w))}\x1b[0m\r\n")
     let tabs: Vec<str> = ["Conflictos", "Compartidas", "Todas", "Invocación", "Issues"]
     for t in 0..5 {
@@ -230,12 +231,12 @@ pub fn tui_render(st: TuiState, cols: u16, rows: u16) -> str fails { std.Malform
         }
     }
     let filter = sanitized(st.filter)?
-    let footer = if st.searching { "Buscar: $filter" } else { "/$filter  j/k mover  Tab/1-5 pestaña  r actualizar  q salir" }
+    let footer = if st.searching { "Buscar: $filter" } else if !st.notice.is_empty() { st.notice.clone() } else { "/$filter  j/k mover  Tab/1-5 pestaña  s sync  r actualizar  q salir" }
     out.push("\x1b[$h;1H\x1b[7m${slice(footer,0,tui_cut(footer,0,w))}\x1b[0m")
     out
 }
 
-fn tui_loop(fd: std.os.Fd, mut st: TuiState, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, cache: str) needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn tui_loop(fd: std.os.Fd, mut st: TuiState, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, cache: str, preview: SyncOptions) needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.Stdio.write_out("\x1b[?1049h\x1b[?25l")?
     let utf8 = std.bytes.Bytes.new()
     let needed = 0u64
@@ -279,19 +280,23 @@ fn tui_loop(fd: std.os.Fd, mut st: TuiState, roots: Vec<DiscoveredRoot>, issues:
                 if pos < count && data[pos] == 126 { pos += 1 }
             }
             if st.searching && b >= 32 && b < 127 { tui_handle_key(mut st, .Char(b)) }
-            else { tui_step(mut st, tui_decode_key(data[start..pos]), height) }
+            else if b == 115 && !st.searching {
+                let plan = sync_plan(preview, "sync", false)
+                st.notice = "Sync preview: ${plan.planned_count} acciones · ${plan.errors_count} errores · chopux-blood --sync --apply"
+            }
+            else { st.notice = ""; tui_step(mut st, tui_decode_key(data[start..pos]), height) }
         }
     }
 }
 
-fn tui_run(report: ScanReport, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, cache: str) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs } {
+fn tui_run(report: ScanReport, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, cache: str, preview: SyncOptions) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs } {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
         std.sys.Stdio.eprintln("--tui requiere una terminal interactiva (TTY)")
         return 2u8
     }
     let st = tui_state(report)
     let fd = std.os.from_raw(0)
-    let code = try { tui_session(fd, mut st, roots, issues, cache)? } catch {
+    let code = try { tui_session(fd, mut st, roots, issues, cache, preview)? } catch {
         std.sys.IoError { .. } => 1u8
     }
     let _raw = std.os.into_raw(move fd)
@@ -299,10 +304,10 @@ fn tui_run(report: ScanReport, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue
     code
 }
 
-fn tui_session(fd: std.os.Fd, mut st: TuiState, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, cache: str) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs } fails { std.sys.IoError } {
+fn tui_session(fd: std.os.Fd, mut st: TuiState, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, cache: str, preview: SyncOptions) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs } fails { std.sys.IoError } {
     let saved = std.sys.Tty.raw_mode(fd)?
     let code = 0u8
-    try { tui_loop(fd, mut st, roots, issues, cache)? } catch {
+    try { tui_loop(fd, mut st, roots, issues, cache, preview)? } catch {
         std.sys.IoError { .. } => code = 1u8
         std.Malformed { .. } => code = 1u8
     }

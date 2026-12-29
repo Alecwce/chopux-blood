@@ -119,7 +119,7 @@ def compare(reference, index, *extra):
 
 
 reference = read(0)
-if (reference["engine"] != "chopux-blood-0.4.0" or reference["roots_scanned"] != 4
+if (reference["engine"] != "chopux-blood-0.5.0" or reference["roots_scanned"] != 4
         or reference["skills_found"] != 563 or reference["issues_count"] != 0
         or not all(reference[k] for k in ("shared_count", "diverged_count",
                      "identical_copies_count", "content_duplicates_count",
@@ -141,7 +141,7 @@ for round_no in range(20):
         samples[index].append((time.perf_counter_ns() - start) / 1e6)
 
 lines = [
-    "# chopux-blood v0.4.0 vs Rust std", "",
+    "# chopux-blood v0.5.0 vs Rust std", "",
     f"{sys.argv[2]} · {sys.argv[3]}", "",
     "600 regular files · 4 roots · 563 skill entries · full JSON parity verified.", "",
     "20 alternating rounds, including process startup and JSON output. "

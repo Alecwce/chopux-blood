@@ -153,7 +153,7 @@ fn build_report(roots_count: u64, skills: Vec<SkillEntry>, issues: Vec<ScanIssue
         schema_version: 1u64, diff: .None, cache_hits: 0, cache_misses: 0,
         diverged_count: diverged, identical_copies_count: conflicts.len() - diverged,
         content_duplicates_count: duplicates.len(), content_duplicates: duplicates,
-        engine: "chopux-blood-0.4.0",
+        engine: "chopux-blood-0.5.0",
         discovered_agents: discovered.clone(), user_invoked_count: users,
         model_invoked_count: skills.len() - users, invocation_mismatches_count: mismatches,
         skills: if details { skills.clone() } else { Vec.new<SkillEntry>() }, roots_scanned: roots_count,
@@ -182,7 +182,7 @@ fn sanitized(s: str) -> str fails { std.Malformed } {
 }
 
 fn format_human(report: ScanReport) -> str fails { std.Malformed } {
-    let out = "chopux-blood 0.4.0 (Blood 0.0.25)\n"
+    let out = "chopux-blood 0.5.0 (Blood 0.0.25)\n"
     out.push("roots=${report.roots_scanned} skills=${report.skills_found} unique=${report.unique_names}")
     out.push(" conflicts=${report.conflicts_count} shared=${report.shared_count} issues=${report.issues_count}\n")
     out.push("user=${report.user_invoked_count} model=${report.model_invoked_count} mismatches=${report.invocation_mismatches_count}\n")

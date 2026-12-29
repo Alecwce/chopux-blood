@@ -433,7 +433,7 @@ test "TUI filter" {
 test "TUI conflict recommendations" {
     let st = tui_fixture()
     let first = tui_render(st,120,24)?
-    assert first.contains("chopux-blood 0.4.0")
+    assert first.contains("chopux-blood 0.5.0")
     assert first.contains("DIVERGED")
     assert first.contains("Inspeccionar diff: versiones desincronizadas")
     tui_handle_key(mut st, .Down)
@@ -451,4 +451,105 @@ test "TUI escapes names and paths" {
     assert frame.contains("/tmp/?[32m")
     assert !frame.contains("\x1b[31m")
     assert !frame.contains("\x1b[32m")
+}
+
+fn seed_skill(root: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/demo/reference")?
+    std.sys.write_text("$root/demo/SKILL.md", body)?
+    std.sys.write_text("$root/demo/reference/a.md", "same")?
+}
+
+fn seed_pair() needs { std.sys.Fs } fails { std.sys.IoError } {
+    seed_skill("/h/.agents/skills", "same")?
+    seed_skill("/h/.codex/skills", "same")?
+}
+
+test "dedupe dry run preserves physical copies" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "dedupe", false)
+        assert r.planned_count == 1
+        assert r.applied_count == 0
+        assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.codex/skills/demo"
+    }
+}
+
+test "dedupe replaces entire identical folder with hub link" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        let r = sync_plan(SyncOptions { home: "/h", hub: "/h/.codex/skills", targets: "", sources: [] }, "dedupe", true)
+        assert r.applied_count == 1
+        assert r.errors_count == 0
+        assert std.sys.Fs.resolve("/h/.agents/skills/demo")? == "/h/.codex/skills/demo"
+        assert !optional_path("/h/.agents/skills", "demo.chopux-bak")
+    }
+}
+
+test "dedupe protects differing references" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        std.sys.write_text("/h/.codex/skills/demo/reference/a.md", "diff")?
+        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "dedupe", true)
+        assert r.applied_count == 0
+        assert r.actions[0].kind == "skipped_diverged"
+        assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.codex/skills/demo"
+    }
+}
+
+test "dedupe protects diverged skills" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        std.sys.write_text("/h/.codex/skills/demo/SKILL.md", "different")?
+        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "dedupe", true)
+        assert r.applied_count == 0
+        assert r.actions[0].kind == "skipped_diverged"
+    }
+}
+
+test "sync propagates to installed agents excluding system skills" {
+    provide { std.sys.MemFs } {
+        seed_skill("/h/.agents/skills", "same")?
+        seed_skill("/h/.codex/skills/.system", "private")?
+        std.sys.Fs.make_dir_all("/h/.gemini/skills")?
+        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "sync", true)
+        assert r.applied_count == 2
+        assert std.sys.Fs.resolve("/h/.gemini/skills/demo")? == "/h/.agents/skills/demo"
+        assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.agents/skills/demo"
+    }
+}
+
+test "sync second apply has no work" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        std.sys.Fs.make_dir_all("/h/.gemini/skills")?
+        let first = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "sync", true)
+        assert first.applied_count == 2
+        let second = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "sync", true)
+        assert second.planned_count == 0
+        assert second.applied_count == 0
+        assert second.errors_count == 0
+    }
+}
+
+test "dedupe preserves existing backup" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        std.sys.Fs.make_dir_all("/h/.codex/skills/demo.chopux-bak")?
+        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "dedupe", true)
+        assert r.errors_count == 1
+        assert r.applied_count == 0
+        assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.codex/skills/demo"
+    }
+}
+
+test "sync filters destinations and protects occupied entries" {
+    provide { std.sys.MemFs } {
+        seed_skill("/h/.agents/skills", "same")?
+        std.sys.Fs.make_dir_all("/h/.codex/skills/demo")?
+        std.sys.Fs.make_dir_all("/h/.gemini/skills")?
+        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "codex", sources: [] }, "sync", true)
+        assert r.applied_count == 0
+        assert r.actions[0].kind == "skipped_exists"
+        assert !optional_path("/h/.gemini/skills", "demo")
+    }
 }

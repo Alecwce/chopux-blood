@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_NAME="chopux-blood"
-PKG_VERSION="0.4.0"
+PKG_VERSION="0.5.0"
 PKG_ARCH="amd64"
 MAINTAINER="Alex II Lazo <alexlazoas23@gmail.com>"
 BIN_SRC="${ROOT_DIR}/target/chopux-blood"
@@ -40,7 +40,7 @@ Architecture: ${PKG_ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Depends: libc6 (>= 2.27)
 Maintainer: ${MAINTAINER}
-Homepage: https://ryukamilabs.com/
+Homepage: https://github.com/Alecwce/chopux-blood
 Description: Auditor CLI ultrarrápido de skills para agentes IA (Blood 0.0.25)
  Binario nativo Linux x86_64 compilado con Blood 0.0.25 sin runtime GTK ni
  WebKit. Escanea carpetas de skills de agentes IA y detecta duplicados y
