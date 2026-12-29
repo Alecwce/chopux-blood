@@ -17,7 +17,7 @@ fn example(name: str, agent: str, path: str) -> SkillEntry {
     SkillEntry {
         name: name.clone(), description: "", agent: agent.clone(), path: path.clone(),
         format: "md", invocation_mode: "model-invoked", invocation_source: "default",
-        globs: "", always_apply: "", physical_id: path.clone(),
+        globs: "", always_apply: "", physical_id: path.clone(), content_sha256: "",
     }
 }
 
@@ -257,5 +257,122 @@ test "absent home and cwd are silent" {
         let found = discover_roots(home, cwd, true)
         assert found.0.is_empty()
         assert found.1.is_empty()
+    }
+}
+
+test "P2 exact SHA and conflict status" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.write_text("/a/x.md", "abc")?
+        std.sys.write_text("/b/x.md", "abc")?
+        let r = scan_roots(["/a", "/b"])
+        assert r.identical_copies_count == 1
+        assert r.conflicts[0].status == "identical_copy"
+        assert r.conflicts[0].hashes[0] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        std.sys.write_text("/a/x.md", "abc\n")?
+        let d = scan_roots(["/a", "/b"])
+        assert d.diverged_count == 1
+        assert d.conflicts[0].status == "diverged"
+        assert d.conflicts[0].severity == "critico"
+        assert d.conflicts[0].unique_hashes == 2
+        assert d.conflicts[0].drift
+    }
+}
+
+test "P2 same content different fallback names" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.write_text("/a/y.md", "abc")?
+        std.sys.write_text("/a/x.md", "abc")?
+        let r = scan_roots(["/a"])
+        assert r.content_duplicates_count == 1
+        assert r.content_duplicates[0].names[0] == "x"
+        assert r.content_duplicates[0].names[1] == "y"
+    }
+}
+
+fn cached_example() -> ScanReport needs { std.sys.Fs } {
+    scan_cached([explicit_root("/a")], [], true, "/cache")
+}
+
+test "P2 cache hit and file and policy invalidation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/agents")?
+        std.sys.write_text("/a/SKILL.md", "abc")?
+        let first = cached_example()
+        assert first.cache_misses == 1
+        assert first.issues.is_empty()
+        let second = cached_example()
+        assert second.cache_hits == 1
+        assert second.skills[0].content_sha256 == first.skills[0].content_sha256
+        std.sys.write_text("/a/SKILL.md", "longer")?
+        let third = cached_example()
+        assert third.cache_misses == 1
+        assert third.skills[0].content_sha256 != first.skills[0].content_sha256
+        std.sys.write_text("/a/agents/openai.yaml", "policy:\n  allow_implicit_invocation: false")?
+        let fourth = cached_example()
+        assert fourth.cache_misses == 1
+        assert fourth.skills[0].invocation_mode == "user-invoked"
+    }
+}
+
+test "P2 corrupt cache rebuilt" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.write_text("/a/x.md", "abc")?
+        std.sys.write_text("/cache", "{")?
+        let r = cached_example()
+        assert r.issues[0].kind == "cache_corrupt"
+        assert cached_example().cache_hits == 1
+    }
+}
+
+test "P2 snapshot roundtrip and diff by hash or mode" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/s/agents")?
+        std.sys.write_text("/a/s/SKILL.md", "abc")?
+        std.sys.write_text("/a/x.md", "x")?
+        std.sys.write_text("/a/y.md", "y")?
+        let first = scan_roots(["/a"])
+        std.sys.write_text("/base", std.json.encode(first))?
+        let old = baseline("/base")
+        assert old is .Some(_)
+        std.sys.Fs.remove("/a/y.md")?
+        std.sys.write_text("/a/z.md", "z")?
+        std.sys.write_text("/a/x.md", "new")?
+        std.sys.write_text("/a/s/agents/openai.yaml", "policy:\n  allow_implicit_invocation: false")?
+        let r = scan_roots(["/a"])
+        if old is .Some(b) {
+            let d = compare_skills("/base", b.skills, r.skills)
+            assert d.added_count == 1
+            assert d.removed_count == 1
+            assert d.modified_count == 2
+            assert d.modified[0].old_mode != d.modified[0].new_mode
+            assert d.modified[1].old_sha256 != d.modified[1].new_sha256
+            r.diff = .Some(d)
+            std.sys.write_text("/second", std.json.encode(r))?
+            assert baseline("/second") is .Some(_)
+        }
+    }
+}
+
+test "P2 CI gates" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.write_text("/a/x.md", "abc")?
+        std.sys.write_text("/b/x.md", "abc")?
+        let r = scan_roots(["/a", "/b"])
+        assert ci_exit(r, true, false, false) == 1u8
+        assert ci_exit(r, false, true, false) == 0u8
+        std.sys.write_text("/b/x.md", "changed")?
+        let d = scan_roots(["/a", "/b"])
+        assert ci_exit(d, false, true, false) == 1u8
+        d.diff = .Some(compare_skills("/base", r.skills, d.skills))
+        assert ci_exit(d, false, false, false) == 0u8
+        assert ci_exit(d, false, false, true) == 1u8
+        d.diff = .Some(compare_skills("/base", d.skills, d.skills))
+        assert ci_exit(d, false, false, true) == 0u8
     }
 }

@@ -5,6 +5,11 @@ const MAX_FILES: u64 = 5000
 const MAX_SKILL_BYTES: u64 = 1048576
 
 struct Scan {
+    enabled: bool,
+    previous: Map<str, CacheEntry>,
+    next_cache: ScanCache,
+    hits: u64,
+    misses: u64,
     skills: Vec<SkillEntry>,
     issues: Vec<ScanIssue>,
     entries: u64,
@@ -16,6 +21,7 @@ fn issue(mut scan: Scan, kind: str, path: str, detail: str) {
 
 
 struct Source {
+    hash: str,
     text: str,
     id: str,
     path: str,
@@ -38,10 +44,8 @@ fn read_source(fd: std.os.Fd, path: str, mut scan: Scan) -> Option<Source> needs
         issue(mut scan, "too_large", path, "File exceeds 1048576 bytes")
         return .None
     }
-    let physical_id = if st.file_id() is .Some(id) {
-        "id:${id.dev}:${id.high}:${id.low}"
-    } else { "path:$path" }
-    .Some(Source { text: buf.to_str()?, id: physical_id, path: path.clone() })
+    let physical_id = file_identity(st, path)
+    .Some(Source { hash: std.enc.hex_32(std.crypto.sha256(buf.view_of())), text: buf.to_str()?, id: physical_id, path: path.clone() })
 }
 
 fn load(file: str, mut scan: Scan) -> Option<Source> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -60,6 +64,26 @@ fn load(file: str, mut scan: Scan) -> Option<Source> needs { std.sys.Fs } fails 
 
 fn process(dir: str, leaf: str, agent: str, mut scan: Scan) needs { std.sys.Fs } {
     let file = std.path.join(dir, leaf)
+    let skill = leaf == "SKILL.md"
+    let format = if skill { "SKILL.md" } else if leaf.ends_with(".mdc") { "mdc" } else { "md" }
+    let stamp: Option<CacheEntry> = .None
+    if scan.enabled {
+        stamp = try { fingerprint(file, dir, format)? } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if stamp is .Some(e) {
+            if scan.previous.get_view(e.canonical_path) is .Some(old) {
+                if matches_cache(e, old) {
+                    scan.skills.push(cached_skill(old, agent))
+                    scan.next_cache.entries.push(old.to_owned())
+                    scan.hits += 1
+                    return
+                }
+            }
+        }
+        scan.misses += 1
+    }
+    let initial_issues = scan.issues.len()
     let source: Option<Source> = try { load(file, mut scan)? } catch {
         std.sys.IoError { .. } => {
             issue(mut scan, "io", file, "Cannot resolve or open file")
@@ -68,8 +92,6 @@ fn process(dir: str, leaf: str, agent: str, mut scan: Scan) needs { std.sys.Fs }
     }
     if source is .Some(src) {
         let meta = parse_frontmatter(src.text)
-        let skill = leaf == "SKILL.md"
-        let format = if skill { "SKILL.md" } else if leaf.ends_with(".mdc") { "mdc" } else { "md" }
         if skill {
             let side = std.path.join(dir, "agents/openai.yaml")
             try {
@@ -89,9 +111,22 @@ fn process(dir: str, leaf: str, agent: str, mut scan: Scan) needs { std.sys.Fs }
                 meta.name = slice(leaf, 0, leaf.len() - format.len() - 1)
             }
         }
+        if stamp is .Some(entry) {
+            if initial_issues == scan.issues.len() && entry.physical_id == src.id && entry.canonical_path == src.path {
+                let e = entry.clone()
+                e.content_sha256 = src.hash.clone()
+                e.name = meta.name.clone()
+                e.description = meta.description.clone()
+                e.globs = meta.globs.clone()
+                e.always_apply = meta.always_apply.clone()
+                e.invocation_mode = meta.invocation_mode.clone()
+                e.invocation_source = meta.invocation_source.clone()
+                scan.next_cache.entries.push(e)
+            }
+        }
         scan.skills.push(SkillEntry {
             name: meta.name, description: meta.description, agent: agent.clone(),
-            path: src.path.clone(), physical_id: src.id.clone(), format: format,
+            content_sha256: src.hash.clone(), path: src.path.clone(), physical_id: src.id.clone(), format: format,
             invocation_mode: meta.invocation_mode, invocation_source: meta.invocation_source,
             globs: meta.globs, always_apply: meta.always_apply,
         })
@@ -164,8 +199,17 @@ fn walk(dir: str, agent: str, depth: u64, mut visited: Set<str>, mut scan: Scan)
 }
 
 fn scan(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool) -> ScanReport needs { std.sys.Fs } {
+    scan_cached(roots, issues, details, "")
+}
+
+fn scan_cached(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool, cache: str) -> ScanReport needs { std.sys.Fs } {
     let agents = Vec.new<str>()
-    let scan = Scan { skills: [], issues: issues.clone(), entries: 0 }
+    let scan = Scan {
+        skills: [], issues: issues.clone(), entries: 0, enabled: !cache.is_empty(),
+        previous: Map.new<str, CacheEntry>(), next_cache: ScanCache { schema_version: 1, entries: [] },
+        hits: 0, misses: 0,
+    }
+    if scan.enabled { restore_cache(cache, mut scan) }
     let seen = Set.new<str>()
     for candidate in roots {
         let root = candidate.path
@@ -194,5 +238,13 @@ fn scan(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool) -> Sc
         if scan.entries > MAX_FILES { break }
     }
     agents.sort()
-    build_report(seen.len(), scan.skills, scan.issues, agents, details)
+    if scan.enabled {
+        try { std.sys.write_text(cache, std.json.encode(scan.next_cache))? } catch {
+            std.sys.IoError { .. } => issue(mut scan, "cache_write", cache, "Cannot write cache")
+        }
+    }
+    let report = build_report(seen.len(), scan.skills, scan.issues, agents, details)
+    report.cache_hits = scan.hits
+    report.cache_misses = scan.misses
+    report
 }

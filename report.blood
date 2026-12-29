@@ -11,11 +11,24 @@ pub struct SkillEntry {
     invocation_source: str,
     globs: str,
     always_apply: str,
+    content_sha256: str,
     physical_id: str,
 }
 
 @derive(std.Json)
+pub struct ContentDuplicate {
+    content_sha256: str,
+    names: Vec<str>,
+    agents: Vec<str>,
+    paths: Vec<str>,
+}
+
+@derive(std.Json)
 pub struct SkillConflict {
+    status: str,
+    drift: bool,
+    unique_hashes: u64,
+    hashes: Vec<str>,
     name: str,
     invocation_mismatch: bool,
     invocation_modes: Vec<str>,
@@ -42,6 +55,14 @@ pub struct ScanIssue {
 
 @derive(std.Json)
 pub struct ScanReport {
+    schema_version: u64,
+    diff: Option<DiffReport>,
+    cache_hits: u64,
+    cache_misses: u64,
+    diverged_count: u64,
+    identical_copies_count: u64,
+    content_duplicates_count: u64,
+    content_duplicates: Vec<ContentDuplicate>,
     engine: str,
     discovered_agents: Vec<str>,
     user_invoked_count: u64,
@@ -74,6 +95,7 @@ fn classify(extra: u64) -> str {
 }
 
 fn build_report(roots_count: u64, skills: Vec<SkillEntry>, issues: Vec<ScanIssue>, discovered: Vec<str>, details: bool) -> ScanReport {
+    let diverged = 0u64
     let users = 0u64
     let mismatches = 0u64
     let groups = Map.new<str, Vec<u64>>()
@@ -91,6 +113,7 @@ fn build_report(roots_count: u64, skills: Vec<SkillEntry>, issues: Vec<ScanIssue
     let shared = Vec.new<SharedSkill>()
     for name in names {
         if groups.get_view(name) is .Some(indices) {
+            let hashes = Vec.new<str>()
             let modes = Vec.new<str>()
             let ids = Set.new<str>()
             let labels = Set.new<str>()
@@ -100,6 +123,7 @@ fn build_report(roots_count: u64, skills: Vec<SkillEntry>, issues: Vec<ScanIssue
             for i in indices {
                 let s = skills[i]
                 if !modes.contains(s.invocation_mode) { modes.push(s.invocation_mode.clone()) }
+                if !hashes.contains(s.content_sha256) { hashes.push(s.content_sha256.clone()) }
                 ids.insert(s.physical_id.clone())
                 if labels.insert(s.agent.clone()) { agents.push(s.agent.clone()) }
                 if files.insert(s.path.clone()) { paths.push(s.path.clone()) }
@@ -108,21 +132,30 @@ fn build_report(roots_count: u64, skills: Vec<SkillEntry>, issues: Vec<ScanIssue
             paths.sort()
             let copies = ids.len()
             if copies > 1 {
+                hashes.sort()
+                let drift = hashes.len() > 1
+                if drift { diverged += 1 }
                 modes.sort()
                 if modes.len() > 1 { mismatches += 1 }
                 let extra = extra_count(copies)
                 conflicts.push(SkillConflict {
                     name: name.clone(), copies: copies, extra: extra,
                     invocation_mismatch: modes.len() > 1, invocation_modes: modes,
-                    severity: classify(extra), agents: agents, paths: paths,
+                    status: if drift { "diverged" } else { "identical_copy" },
+                    drift: drift, unique_hashes: hashes.len(), hashes: hashes,
+                    severity: if drift { "critico" } else { classify(extra) }, agents: agents, paths: paths,
                 })
             } else if agents.len() > 1 {
                 shared.push(SharedSkill { name: name.clone(), agents: agents, paths: paths })
             }
         }
     }
+    let duplicates = duplicate_content(skills)
     ScanReport {
-        engine: "chopux-blood-0.2.0",
+        schema_version: 1u64, diff: .None, cache_hits: 0, cache_misses: 0,
+        diverged_count: diverged, identical_copies_count: conflicts.len() - diverged,
+        content_duplicates_count: duplicates.len(), content_duplicates: duplicates,
+        engine: "chopux-blood-0.3.0",
         discovered_agents: discovered.clone(), user_invoked_count: users,
         model_invoked_count: skills.len() - users, invocation_mismatches_count: mismatches,
         skills: if details { skills.clone() } else { Vec.new<SkillEntry>() }, roots_scanned: roots_count,
@@ -151,10 +184,16 @@ fn sanitized(s: str) -> str fails { std.Malformed } {
 }
 
 fn format_human(report: ScanReport) -> str fails { std.Malformed } {
-    let out = "chopux-blood 0.2.0 (Blood 0.0.25)\n"
+    let out = "chopux-blood 0.3.0 (Blood 0.0.25)\n"
     out.push("roots=${report.roots_scanned} skills=${report.skills_found} unique=${report.unique_names}")
     out.push(" conflicts=${report.conflicts_count} shared=${report.shared_count} issues=${report.issues_count}\n")
     out.push("user=${report.user_invoked_count} model=${report.model_invoked_count} mismatches=${report.invocation_mismatches_count}\n")
+    out.push("diverged=${report.diverged_count} identical=${report.identical_copies_count} duplicates=${report.content_duplicates_count} cache_hits=${report.cache_hits} cache_misses=${report.cache_misses}\n")
+    if report.diff is .Some(d) { out.push(format_diff(d)?) }
+    for group in report.content_duplicates {
+        out.push("[duplicate] ${group.content_sha256}\n")
+        for path in group.paths { out.push("  ${sanitized(path)?}\n") }
+    }
     for skill in report.skills {
         out.push("[${sanitized(skill.invocation_mode)?}] ${sanitized(skill.name)?} ${sanitized(skill.path)?}\n")
     }
@@ -162,7 +201,7 @@ fn format_human(report: ScanReport) -> str fails { std.Malformed } {
         out.push("[${sanitized(c.severity)?}] ")
         if c.invocation_mismatch { out.push("[invocation mismatch] ") }
         out.push(sanitized(c.name)?)
-        out.push(" (copies=${c.copies}, extra=${c.extra})\n")
+        out.push(" (${c.status}, copies=${c.copies}, extra=${c.extra})\n")
         for p in c.paths { out.push("  ${sanitized(p)?}\n") }
     }
     for s in report.shared {
@@ -173,4 +212,40 @@ fn format_human(report: ScanReport) -> str fails { std.Malformed } {
         out.push("[${sanitized(i.kind)?}] ${sanitized(i.path)?}: ${sanitized(i.detail)?}\n")
     }
     out
+}
+
+fn duplicate_content(skills: Vec<SkillEntry>) -> Vec<ContentDuplicate> {
+    let groups = Map.new<str, Vec<u64>>()
+    for i in 0..skills.len() {
+        let hash = skills[i].content_sha256
+        let indices = groups.remove(hash).unwrap_or(Vec.new<u64>())
+        indices.push(i)
+        groups.insert(hash.clone(), indices)
+    }
+    let hashes = Vec.new<str>()
+    for hash in groups.keys_view() { hashes.push(hash.clone()) }
+    hashes.sort()
+    let result = Vec.new<ContentDuplicate>()
+    for hash in hashes {
+        if groups.get_view(hash) is .Some(indices) {
+            if indices.len() < 2 { continue }
+            let names = Vec.new<str>()
+            let agents = Vec.new<str>()
+            let paths = Vec.new<str>()
+            for i in indices {
+                let s = skills[i]
+                if !names.contains(s.name) { names.push(s.name.clone()) }
+                if !agents.contains(s.agent) { agents.push(s.agent.clone()) }
+                if !paths.contains(s.path) { paths.push(s.path.clone()) }
+            }
+            if names.len() < 2 { continue }
+            names.sort()
+            agents.sort()
+            paths.sort()
+            result.push(ContentDuplicate {
+                content_sha256: hash.clone(), names: names, agents: agents, paths: paths,
+            })
+        }
+    }
+    result
 }

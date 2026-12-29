@@ -1,0 +1,104 @@
+namespace chopux_blood
+
+@derive(std.Json)
+pub struct DiffChange {
+    name: str,
+    agent: str,
+    path: str,
+    old_sha256: str,
+    new_sha256: str,
+    old_mode: str,
+    new_mode: str,
+}
+
+@derive(std.Json)
+pub struct DiffReport {
+    schema_version: u64,
+    baseline_path: str,
+    added_count: u64,
+    removed_count: u64,
+    modified_count: u64,
+    has_changes: bool,
+    added: Vec<DiffChange>,
+    removed: Vec<DiffChange>,
+    modified: Vec<DiffChange>,
+}
+
+fn index_skills(skills: Vec<SkillEntry>) -> Map<str, u64> {
+    let index = Map.new<str, u64>()
+    for i in 0..skills.len() {
+        let s = skills[i]
+        let pair: Vec<str> = [s.agent.clone(), s.path.clone()]
+        index.insert(std.json.encode(pair), i)
+    }
+    index
+}
+
+fn compare_skills(path: str, before: Vec<SkillEntry>, after: Vec<SkillEntry>) -> DiffReport {
+    let old = index_skills(before)
+    let current = index_skills(after)
+    let keys = Vec.new<str>()
+    for k in old.keys_view() { keys.push(k.clone()) }
+    for k in current.keys_view() {
+        if old.get_view(k) is .None { keys.push(k.clone()) }
+    }
+    keys.sort()
+    let added = Vec.new<DiffChange>()
+    let removed = Vec.new<DiffChange>()
+    let modified = Vec.new<DiffChange>()
+    for key in keys {
+        if current.get_view(key) is .Some(i) {
+            let s = after[i]
+            let change = DiffChange {
+                name: s.name.clone(), agent: s.agent.clone(), path: s.path.clone(),
+                old_sha256: "", old_mode: "", new_sha256: s.content_sha256.clone(), new_mode: s.invocation_mode.clone(),
+            }
+            if old.get_view(key) is .Some(j) {
+                let prev = before[j]
+                if prev.content_sha256 == s.content_sha256 && prev.invocation_mode == s.invocation_mode { continue }
+                change.old_sha256 = prev.content_sha256.clone()
+                change.old_mode = prev.invocation_mode.clone()
+                modified.push(change)
+            } else { added.push(change) }
+        } else if old.get_view(key) is .Some(j) {
+            let s = before[j]
+            removed.push(DiffChange {
+                name: s.name.clone(), agent: s.agent.clone(), path: s.path.clone(),
+                old_sha256: s.content_sha256.clone(), old_mode: s.invocation_mode.clone(), new_sha256: "", new_mode: "",
+            })
+        }
+    }
+    DiffReport {
+        schema_version: 1, baseline_path: path.clone(),
+        added_count: added.len(), removed_count: removed.len(), modified_count: modified.len(),
+        has_changes: !added.is_empty() || !removed.is_empty() || !modified.is_empty(),
+        added: added, removed: removed, modified: modified,
+    }
+}
+
+fn format_diff(d: DiffReport) -> str fails { std.Malformed } {
+    let out = "[diff] added=${d.added_count} removed=${d.removed_count} modified=${d.modified_count}\n"
+    for c in d.added { out.push("+ ${sanitized(c.agent)?} ${sanitized(c.name)?} ${sanitized(c.path)?}\n") }
+    for c in d.removed { out.push("- ${sanitized(c.agent)?} ${sanitized(c.name)?} ${sanitized(c.path)?}\n") }
+    for c in d.modified {
+        out.push("~ ${sanitized(c.agent)?} ${sanitized(c.name)?} ${sanitized(c.path)?}\n")
+        if c.old_sha256 != c.new_sha256 {
+            out.push("  sha256 ${sanitized(c.old_sha256)?} -> ${sanitized(c.new_sha256)?}\n")
+        }
+        if c.old_mode != c.new_mode {
+            out.push("  mode ${sanitized(c.old_mode)?} -> ${sanitized(c.new_mode)?}\n")
+        }
+    }
+    out
+}
+
+fn baseline(path: str) -> Option<ScanReport> needs { std.sys.Fs } {
+    let text = try { document(path)? } catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    let report = try { std.json.decode<ScanReport>(text)? } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    if report.schema_version != 1 || (report.skills_found > 0 && report.skills.is_empty()) { return .None }
+    .Some(report)
+}

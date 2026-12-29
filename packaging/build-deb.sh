@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_NAME="chopux-blood"
-PKG_VERSION="0.2.0"
+PKG_VERSION="0.3.0"
 PKG_ARCH="amd64"
 MAINTAINER="Alex II Lazo <alexlazoas23@gmail.com>"
 BIN_SRC="${ROOT_DIR}/target/chopux-blood"

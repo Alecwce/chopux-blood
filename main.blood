@@ -1,8 +1,24 @@
 namespace chopux_blood
 
+priv fn ci_exit(report: ScanReport, conflict: bool, drift: bool, changes: bool) -> u8 {
+    if conflict && report.conflicts_count > 0 { return 1u8 }
+    if drift && (report.diverged_count > 0 || report.invocation_mismatches_count > 0) { return 1u8 }
+    if report.diff is .Some(d) {
+        if changes && d.has_changes { return 1u8 }
+    }
+    0u8
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.SystemFs, std.sys.SystemStdio } {
-        let usage = "Uso: chopux-blood [--auto] [--json] [--skills] [--no-local] [-h|--help] [--] [RAÍZ...]"
+        let usage = "Uso: chopux-blood [--auto] [--json] [--skills] [--no-local] [--cache FILE] [--save-snapshot FILE] [--diff FILE] [--fail-on-conflict] [--fail-on-drift] [--fail-on-diff] [-h|--help] [--] [RAÍZ...]"
+        let pending = ""
+        let cache = ""
+        let snapshot = ""
+        let diff_path = ""
+        let conflict = false
+        let drift = false
+        let changes = false
         let as_json = false
         let automatic = false
         let details = false
@@ -11,7 +27,24 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let roots = Vec.new<DiscoveredRoot>()
         let args = provide { std.sys.SystemEnv } { std.os.args() }
         for a in args {
-            if options && a == "--" {
+            if !pending.is_empty() {
+                if a.is_empty() || a.starts_with("-") {
+                    std.sys.Stdio.eprintln("Falta FILE para $pending")
+                    return 2u8
+                }
+                if pending == "--cache" { cache = a.clone() }
+                else if pending == "--diff" { diff_path = a.clone() }
+                else { snapshot = a.clone() }
+                pending = ""
+            } else if options && (a == "--cache" || a == "--diff" || a == "--save-snapshot") {
+                pending = a.clone()
+            } else if options && a == "--fail-on-conflict" {
+                conflict = true
+            } else if options && a == "--fail-on-drift" {
+                drift = true
+            } else if options && a == "--fail-on-diff" {
+                changes = true
+            } else if options && a == "--" {
                 options = false
             } else if options && a == "--json" {
                 as_json = true
@@ -31,6 +64,18 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 roots.push(explicit_root(a))
             }
         }
+        if !pending.is_empty() || (changes && diff_path.is_empty()) {
+            std.sys.Stdio.eprintln(usage)
+            return 2u8
+        }
+        let previous: Option<ScanReport> = .None
+        if !diff_path.is_empty() {
+            previous = baseline(diff_path)
+            if previous is .None {
+                std.sys.Stdio.eprintln("No se pudo leer un snapshot válido para --diff")
+                return 2u8
+            }
+        }
         let issues = Vec.new<ScanIssue>()
         if automatic || roots.is_empty() {
             let home: Option<str> = provide { std.sys.SystemEnv } { std.sys.Env.var("HOME") }
@@ -39,7 +84,21 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             for root in found.0 { roots.push(root.clone()) }
             issues = found.1
         }
-        let report = scan(roots, issues, details)
+        let full = details || !snapshot.is_empty() || !diff_path.is_empty()
+        let report = if cache.is_empty() { scan(roots, issues, full) }
+            else { scan_cached(roots, issues, full, cache) }
+        if previous is .Some(old) {
+            report.diff = .Some(compare_skills(diff_path, old.skills, report.skills))
+        }
+        if !snapshot.is_empty() {
+            try { std.sys.write_text(snapshot, std.json.encode(report))? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("Error al guardar el snapshot")
+                    return 2u8
+                }
+            }
+        }
+        if !details { report.skills = [] }
         let text = if as_json {
             "${std.json.encode(report)}\n"
         } else {
@@ -51,6 +110,6 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             }
         }
         std.sys.Stdio.write_out(text)?
-        0u8
+        ci_exit(report, conflict, drift, changes)
     }
 }
