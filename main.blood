@@ -6,6 +6,7 @@ pub struct SkillEntry {
     description: str,
     agent: str,
     path: str,
+    physical_id: str,
 }
 
 @derive(std.Json)
@@ -15,6 +16,21 @@ pub struct SkillConflict {
     extra: u64,
     severity: str,
     agents: Vec<str>,
+    paths: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct SharedSkill {
+    name: str,
+    agents: Vec<str>,
+    paths: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ScanIssue {
+    kind: str,
+    path: str,
+    detail: str,
 }
 
 @derive(std.Json)
@@ -25,6 +41,10 @@ pub struct ScanReport {
     unique_names: u64,
     conflicts_count: u64,
     conflicts: Vec<SkillConflict>,
+    shared_count: u64,
+    shared: Vec<SharedSkill>,
+    issues_count: u64,
+    issues: Vec<ScanIssue>,
 }
 
 fn strip_quotes(s: str) -> str {
@@ -75,130 +95,276 @@ fn classify(extra: u64) -> str {
     }
 }
 
+const MAX_DEPTH: u64 = 6
+const MAX_FILES: u64 = 5000
+const MAX_SKILL_BYTES: u64 = 1048576
+
 fn agent_label(root: str) -> str {
-    let parts = root.split("/")
+    let parent = ""
     let last = ""
-    for p in parts {
-        if p.trim().len() > 0 { last = p.clone() }
-    }
-    if last.len() == 0 { root.clone() } else { last }
-}
-
-fn path_exists(p: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.exists(p)? } catch { _ => false }
-}
-
-fn scan_root(root: str, mut out: Vec<SkillEntry>) needs { std.sys.Fs } {
-    if !path_exists(root) { return }
-    let entries = try { std.sys.Fs.list(root)? } catch { _ => { return } }
-    let label = agent_label(root)
-    for entry in entries {
-        let sub = std.path.join(root, entry.name)
-        let skill_file = std.path.join(sub, "SKILL.md")
-        if path_exists(skill_file) {
-            let content = try { std.sys.Fs.read_text(skill_file)? } catch { _ => { continue } }
-            let meta = parse_frontmatter(content)
-            let skill_name = if meta.0.len() > 0 { meta.0 } else { entry.name.clone() }
-            out.push(SkillEntry {
-                name: skill_name,
-                description: meta.1,
-                agent: label.clone(),
-                path: skill_file,
-            })
+    for p in root.split("/") {
+        if !p.is_empty() {
+            parent = last.clone()
+            last = p.clone()
         }
     }
+    if !parent.is_empty() && (last == "skills" || last == "rules" || last == "agents" || last == "plugins") {
+        return "$parent/$last"
+    }
+    if last.is_empty() { root.clone() } else { last }
 }
 
-fn build_report(roots_count: u64, skills: Vec<SkillEntry>) -> ScanReport {
-    let groups = Map.new<str, Vec<str>>()
-    for s in skills {
-        let list = groups.remove(s.name).unwrap_or(Vec.new<str>())
-        list.push(s.agent.clone())
-        groups.insert(s.name.clone(), list)
+struct Scan {
+    skills: Vec<SkillEntry>,
+    issues: Vec<ScanIssue>,
+    entries: u64,
+}
+
+fn issue(mut scan: Scan, kind: str, path: str, detail: str) {
+    scan.issues.push(ScanIssue { kind: kind.clone(), path: path.clone(), detail: detail.clone() })
+}
+
+fn read_skill(fd: std.os.Fd, path: str, dir: str, agent: str, mut scan: Scan) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.kind != std.sys.FileKind.File {
+        issue(mut scan, "not_file", path, "Expected a regular file")
+        return
+    }
+    let buf = std.bytes.Bytes.new()
+    if st.len <= MAX_SKILL_BYTES {
+        while buf.len() <= MAX_SKILL_BYTES {
+            let remaining = MAX_SKILL_BYTES + 1 - buf.len()
+            if std.sys.Fs.read_some_max(fd, mut buf, remaining)? == 0 { break }
+        }
+    }
+    if st.len > MAX_SKILL_BYTES || buf.len() > MAX_SKILL_BYTES {
+        issue(mut scan, "too_large", path, "SKILL.md exceeds 1048576 bytes")
+        return
+    }
+    let physical_id = if st.file_id() is .Some(id) {
+        "id:${id.dev}:${id.high}:${id.low}"
+    } else { "path:$path" }
+    let meta = parse_frontmatter(buf.to_str()?)
+    let name = if meta.0.is_empty() {
+        let parts = dir.split("/")
+        parts[parts.len() - 1].clone()
+    } else { meta.0 }
+    scan.skills.push(SkillEntry {
+        name: name, description: meta.1, agent: agent.clone(),
+        path: path.clone(), physical_id: physical_id,
+    })
+}
+
+fn load_skill(file: str, dir: str, agent: str, mut scan: Scan) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.sys.Fs.resolve(file)?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    try { read_skill(fd, path, dir, agent, mut scan)? } catch {
+        std.sys.IoError { .. } => issue(mut scan, "io", path, "Cannot stat or read file")
+        std.Malformed { .. } => issue(mut scan, "malformed", path, "Invalid UTF-8")
+    }
+    try { std.sys.Fs.close(move fd)? } catch {
+        std.sys.IoError { .. } => issue(mut scan, "io", path, "Cannot close file")
+    }
+}
+
+fn walk(dir: str, agent: str, depth: u64, mut visited: Set<str>, mut scan: Scan) needs { std.sys.Fs } {
+    if !visited.insert(dir.clone()) { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => {
+            issue(mut scan, "io", dir, "Cannot list directory")
+            return
+        }
+    }
+    let children = Vec.new<str>()
+    for entry in entries {
+        if scan.entries >= MAX_FILES {
+            issue(mut scan, "max_files", dir, "Entry limit reached")
+            scan.entries = MAX_FILES + 1
+            return
+        }
+        scan.entries += 1
+        let path = std.path.join(dir, entry.name)
+        if entry.name == "SKILL.md" {
+            try { load_skill(path, dir, agent, mut scan)? } catch {
+                std.sys.IoError { .. } => issue(mut scan, "io", path, "Cannot resolve or open file")
+            }
+            return
+        }
+        if entry.kind == std.sys.FileKind.Dir || entry.kind == std.sys.FileKind.Symlink {
+            children.push(path)
+        }
+    }
+    for child in children {
+        if scan.entries > MAX_FILES { return }
+        let canonical = try { std.sys.Fs.resolve(child)? } catch {
+            std.sys.IoError { .. } => {
+                issue(mut scan, "io", child, "Cannot resolve entry")
+                continue
+            }
+        }
+        if visited.contains(canonical) { continue }
+        let st = try { std.sys.Fs.stat(canonical)? } catch {
+            std.sys.IoError { .. } => {
+                issue(mut scan, "io", child, "Cannot stat entry")
+                continue
+            }
+        }
+        if st.kind != std.sys.FileKind.Dir { continue }
+        if depth >= MAX_DEPTH {
+            issue(mut scan, "max_depth", child, "Depth limit reached")
+            continue
+        }
+        walk(canonical, agent, depth + 1, mut visited, mut scan)
+    }
+}
+
+fn scan_roots(roots: Vec<str>) -> ScanReport needs { std.sys.Fs } {
+    let scan = Scan { skills: [], issues: [], entries: 0 }
+    let seen = Set.new<str>()
+    for root in roots {
+        let canonical = try { std.sys.Fs.resolve(root)? } catch {
+            std.sys.IoError { .. } => {
+                issue(mut scan, "io", root, "Cannot resolve root")
+                continue
+            }
+        }
+        if seen.contains(canonical) { continue }
+        // resolve can return a normalized path even when the leaf is missing.
+        let st = try { std.sys.Fs.stat(canonical)? } catch {
+            std.sys.IoError { .. } => {
+                issue(mut scan, "io", root, "Cannot stat root")
+                continue
+            }
+        }
+        if st.kind != std.sys.FileKind.Dir {
+            issue(mut scan, "not_dir", root, "Expected a directory")
+            continue
+        }
+        seen.insert(canonical.clone())
+        let visited = Set.new<str>()
+        walk(canonical, agent_label(canonical), 0, mut visited, mut scan)
+        if scan.entries > MAX_FILES { break }
+    }
+    build_report(seen.len(), scan.skills, scan.issues)
+}
+
+fn build_report(roots_count: u64, skills: Vec<SkillEntry>, issues: Vec<ScanIssue>) -> ScanReport {
+    let groups = Map.new<str, Vec<u64>>()
+    for i in 0..skills.len() {
+        let key = skills[i].name
+        let indices = groups.remove(key).unwrap_or(Vec.new<u64>())
+        indices.push(i)
+        groups.insert(key.clone(), indices)
     }
     let names = Vec.new<str>()
     for k in groups.keys_view() { names.push(k.clone()) }
     names.sort()
     let conflicts = Vec.new<SkillConflict>()
-    let conflict_total: u64 = 0
+    let shared = Vec.new<SharedSkill>()
     for name in names {
-        if groups.lookup(name) is .Some(agents) {
-            let copies = agents.len()
-            let extra = extra_count(copies)
-            if extra > 0u64 {
-                conflict_total = conflict_total + 1u64
+        if groups.get_view(name) is .Some(indices) {
+            let ids = Set.new<str>()
+            let labels = Set.new<str>()
+            let files = Set.new<str>()
+            let agents = Vec.new<str>()
+            let paths = Vec.new<str>()
+            for i in indices {
+                let s = skills[i]
+                ids.insert(s.physical_id.clone())
+                if labels.insert(s.agent.clone()) { agents.push(s.agent.clone()) }
+                if files.insert(s.path.clone()) { paths.push(s.path.clone()) }
+            }
+            agents.sort()
+            paths.sort()
+            let copies = ids.len()
+            if copies > 1 {
+                let extra = extra_count(copies)
                 conflicts.push(SkillConflict {
-                    name: name.clone(),
-                    copies: copies,
-                    extra: extra,
-                    severity: classify(extra),
-                    agents: agents,
+                    name: name.clone(), copies: copies, extra: extra,
+                    severity: classify(extra), agents: agents, paths: paths,
                 })
+            } else if agents.len() > 1 {
+                shared.push(SharedSkill { name: name.clone(), agents: agents, paths: paths })
             }
         }
     }
-    let unique_n = names.len()
-    let found_n = skills.len()
     ScanReport {
-        engine: "chopux-blood-0.0.25",
-        roots_scanned: roots_count,
-        skills_found: found_n,
-        unique_names: unique_n,
-        conflicts_count: conflict_total,
-        conflicts: conflicts,
+        engine: "chopux-blood-0.0.25", roots_scanned: roots_count,
+        skills_found: skills.len(), unique_names: names.len(),
+        conflicts_count: conflicts.len(), conflicts: conflicts,
+        shared_count: shared.len(), shared: shared,
+        issues_count: issues.len(), issues: issues.clone(),
     }
 }
 
-fn format_human(report: ScanReport) -> str {
+fn sanitized(s: str) -> str fails { std.Malformed } {
     let buf = std.bytes.Bytes.new()
-    buf.push_str("chopux-blood 0.1.0 (Blood 0.0.25)\n")
-    buf.push_str("roots=")
-    buf.push_u64(report.roots_scanned)
-    buf.push_str(" skills=")
-    buf.push_u64(report.skills_found)
-    buf.push_str(" unique=")
-    buf.push_u64(report.unique_names)
-    buf.push_str(" conflicts=")
-    buf.push_u64(report.conflicts_count)
-    buf.push_str("\n")
-    for c in report.conflicts {
-        buf.push_str("[")
-        buf.push_str(c.severity)
-        buf.push_str("] ")
-        buf.push_str(c.name)
-        buf.push_str(" (copies=")
-        buf.push_u64(c.copies)
-        buf.push_str(", extra=")
-        buf.push_u64(c.extra)
-        buf.push_str(")\n")
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        buf.push_byte(if b < 32 || b == 127 { 63u8 } else { b })
     }
-    try { buf.to_str()? } catch { _ => "" }
+    buf.to_str()?
 }
 
-pub fn main() fails { std.sys.IoError, std.Malformed } {
-    provide { std.sys.Host } {
-        let args = std.os.args()
+fn format_human(report: ScanReport) -> str fails { std.Malformed } {
+    let out = "chopux-blood 0.1.0 (Blood 0.0.25)\n"
+    out.push("roots=${report.roots_scanned} skills=${report.skills_found} unique=${report.unique_names}")
+    out.push(" conflicts=${report.conflicts_count} shared=${report.shared_count} issues=${report.issues_count}\n")
+    for c in report.conflicts {
+        out.push("[${c.severity}] ")
+        out.push(sanitized(c.name)?)
+        out.push(" (copies=${c.copies}, extra=${c.extra})\n")
+        for p in c.paths { out.push("  ${sanitized(p)?}\n") }
+    }
+    for s in report.shared {
+        out.push("[shared] ${sanitized(s.name)?}\n")
+        for p in s.paths { out.push("  ${sanitized(p)?}\n") }
+    }
+    for i in report.issues {
+        out.push("[${sanitized(i.kind)?}] ${sanitized(i.path)?}: ${sanitized(i.detail)?}\n")
+    }
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let usage = "Uso: chopux-blood [--json] [-h|--help] [--] RAÍZ..."
         let as_json = false
+        let options = true
         let roots = Vec.new<str>()
+        let args = provide { std.sys.SystemEnv } { std.os.args() }
         for a in args {
-            if a == "--json" {
+            if options && a == "--" {
+                options = false
+            } else if options && a == "--json" {
                 as_json = true
+            } else if options && (a == "-h" || a == "--help") {
+                std.sys.Stdio.write_out("$usage\n")?
+                return 0u8
+            } else if options && a.starts_with("-") {
+                std.sys.Stdio.eprintln(usage)
+                return 2u8
             } else {
                 roots.push(a.clone())
             }
         }
-        let skills = Vec.new<SkillEntry>()
-        for r in roots {
-            scan_root(r, mut skills)
+        if roots.is_empty() {
+            std.sys.Stdio.eprintln(usage)
+            return 2u8
         }
-        let report = build_report(roots.len(), skills)
+        let report = scan_roots(roots)
         let text = if as_json {
-            let enc = std.json.encode(report)
-            "$enc\n"
+            "${std.json.encode(report)}\n"
         } else {
-            format_human(report)
+            try { format_human(report)? } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("Error de codificación del informe")
+                    return 1u8
+                }
+            }
         }
         std.sys.Stdio.write_out(text)?
+        0u8
     }
 }
 
@@ -217,13 +383,13 @@ test "parse malformed returns empty" {
 
 test "build report conflicts sorted" {
     let skills = Vec.new<SkillEntry>()
-    skills.push(SkillEntry { name: "review", description: "", agent: "opencode", path: "a" })
-    skills.push(SkillEntry { name: "deploy", description: "", agent: "claude", path: "b" })
-    skills.push(SkillEntry { name: "review", description: "", agent: "claude", path: "c" })
-    skills.push(SkillEntry { name: "format", description: "", agent: "gemini", path: "d" })
-    skills.push(SkillEntry { name: "deploy", description: "", agent: "codex", path: "e" })
-    skills.push(SkillEntry { name: "review", description: "", agent: "codex", path: "f" })
-    let r = build_report(3u64, skills)
+    skills.push(SkillEntry { name: "review", description: "", agent: "opencode", path: "a", physical_id: "a" })
+    skills.push(SkillEntry { name: "deploy", description: "", agent: "claude", path: "b", physical_id: "b" })
+    skills.push(SkillEntry { name: "review", description: "", agent: "claude", path: "c", physical_id: "c" })
+    skills.push(SkillEntry { name: "format", description: "", agent: "gemini", path: "d", physical_id: "d" })
+    skills.push(SkillEntry { name: "deploy", description: "", agent: "codex", path: "e", physical_id: "e" })
+    skills.push(SkillEntry { name: "review", description: "", agent: "codex", path: "f", physical_id: "f" })
+    let r = build_report(3u64, skills, [])
     assert r.skills_found == 6u64
     assert r.unique_names == 3u64
     assert r.conflicts_count == 2u64
@@ -233,20 +399,92 @@ test "build report conflicts sorted" {
     assert r.conflicts[1].severity == "critico"
 }
 
-test "memfs recursive scan" {
+test "duplicate canonical root" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("opencode/review")?
-        std.sys.Fs.make_dir_all("claude/review")?
-        std.sys.Fs.make_dir_all("claude/format")?
-        std.sys.write_text("opencode/review/SKILL.md", "---\nname: review\ndescription: A\n---\n")?
-        std.sys.write_text("claude/review/SKILL.md", "---\nname: review\ndescription: B\n---\n")?
-        std.sys.write_text("claude/format/SKILL.md", "---\nname: format\ndescription: C\n---\n")?
-        let skills = Vec.new<SkillEntry>()
-        scan_root("opencode", mut skills)
-        scan_root("claude", mut skills)
-        let r = build_report(2u64, skills)
-        assert r.skills_found == 3u64
-        assert r.conflicts_count == 1u64
-        assert r.conflicts[0].name == "review"
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.write_text("/a/SKILL.md", "body")?
+        std.sys.Fs.symlink("/a", "/alias")?
+        let r = scan_roots(["/a", "/a", "/alias"])
+        assert r.roots_scanned == 1
+        assert r.skills_found == 1
+        assert r.conflicts_count == 0
+        assert r.issues_count == 0
+    }
+}
+
+test "shared file across agents" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.gemini/skills")?
+        std.sys.Fs.make_dir_all("/.codex/skills")?
+        std.sys.write_text("/source", "---\nname: review\n---\n")?
+        std.sys.Fs.symlink("/source", "/.gemini/skills/SKILL.md")?
+        std.sys.Fs.symlink("/source", "/.codex/skills/SKILL.md")?
+        let r = scan_roots(["/.gemini/skills", "/.codex/skills"])
+        assert r.conflicts_count == 0
+        assert r.shared_count == 1
+        assert r.shared[0].agents[1] == ".gemini/skills"
+        assert r.shared[0].paths.len() == 1
+    }
+}
+
+test "distinct files with same name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/review")?
+        std.sys.Fs.make_dir_all("/b/review")?
+        std.sys.write_text("/a/review/SKILL.md", "a")?
+        std.sys.write_text("/b/review/SKILL.md", "b")?
+        let r = scan_roots(["/a", "/b"])
+        assert r.conflicts_count == 1
+        assert r.conflicts[0].copies == 2
+        assert r.conflicts[0].paths.len() == 2
+    }
+}
+
+test "cycles and nested skill boundaries" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/sub/review/ignored")?
+        std.sys.Fs.symlink("/a", "/a/sub/back")?
+        std.sys.write_text("/a/sub/review/SKILL.md", "a")?
+        std.sys.write_text("/a/sub/review/ignored/SKILL.md", "b")?
+        let r = scan_roots(["/a"])
+        assert r.skills_found == 1
+        assert r.issues_count == 0
+    }
+}
+
+test "broken link and missing root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.symlink("/missing", "/a/SKILL.md")?
+        let r = scan_roots(["/a", "/missing"])
+        assert r.roots_scanned == 1
+        assert r.issues_count == 2
+        assert r.issues[0].path == "/a/SKILL.md"
+        assert r.issues[1].path == "/missing"
+    }
+}
+
+test "human output sanitizes controls" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/b")?
+        let md = "---\nname: bad\x1b[31m\x7f\tname\n---\n"
+        std.sys.write_text("/a/SKILL.md", md)?
+        std.sys.write_text("/b/SKILL.md", md)?
+        let output = format_human(scan_roots(["/a", "/b", "/bad\npath"]))?
+        assert output.contains("bad?[31m??name")
+        assert output.contains("/bad?path")
+    }
+}
+
+test "invalid UTF-8 and depth limit are reported" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/1/2/3/4/5/6/7")?
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.Fs.write("/b/SKILL.md", b"\xff")?
+        let r = scan_roots(["/a", "/b"])
+        assert r.issues_count == 2
+        assert r.issues[0].kind == "max_depth"
+        assert r.issues[1].kind == "malformed"
     }
 }
