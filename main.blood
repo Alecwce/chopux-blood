@@ -1,0 +1,252 @@
+namespace chopux_blood
+
+@derive(std.Json)
+pub struct SkillEntry {
+    name: str,
+    description: str,
+    agent: str,
+    path: str,
+}
+
+@derive(std.Json)
+pub struct SkillConflict {
+    name: str,
+    copies: u64,
+    extra: u64,
+    severity: str,
+    agents: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ScanReport {
+    engine: str,
+    roots_scanned: u64,
+    skills_found: u64,
+    unique_names: u64,
+    conflicts_count: u64,
+    conflicts: Vec<SkillConflict>,
+}
+
+fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        let mid: view str = t[1..(t.len() - 1u64)]
+        return mid.to_owned()
+    }
+    if t.len() >= 2 && t.starts_with("'") && t.ends_with("'") {
+        let mid: view str = t[1..(t.len() - 1u64)]
+        return mid.to_owned()
+    }
+    t
+}
+
+fn parse_frontmatter(raw: str) -> (str, str) {
+    let lines = raw.lines()
+    if lines.len() == 0 { return ("", "") }
+    if lines[0].trim() != "---" { return ("", "") }
+    let name = ""
+    let desc = ""
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed == "---" { break }
+        if trimmed.starts_with("name:") {
+            let val: view str = trimmed[5..trimmed.len()]
+            name = strip_quotes(val.to_owned())
+        } else if trimmed.starts_with("description:") {
+            let val: view str = trimmed[12..trimmed.len()]
+            desc = strip_quotes(val.to_owned())
+        }
+    }
+    (name, desc)
+}
+
+fn extra_count(copies: u64) -> u64 {
+    if copies > 1u64 { copies - 1u64 } else { 0u64 }
+}
+
+fn classify(extra: u64) -> str {
+    if extra == 0u64 {
+        "ok"
+    } else if extra == 1u64 {
+        "revisar"
+    } else {
+        "critico"
+    }
+}
+
+fn agent_label(root: str) -> str {
+    let parts = root.split("/")
+    let last = ""
+    for p in parts {
+        if p.trim().len() > 0 { last = p.clone() }
+    }
+    if last.len() == 0 { root.clone() } else { last }
+}
+
+fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { _ => false }
+}
+
+fn scan_root(root: str, mut out: Vec<SkillEntry>) needs { std.sys.Fs } {
+    if !path_exists(root) { return }
+    let entries = try { std.sys.Fs.list(root)? } catch { _ => { return } }
+    let label = agent_label(root)
+    for entry in entries {
+        let sub = std.path.join(root, entry.name)
+        let skill_file = std.path.join(sub, "SKILL.md")
+        if path_exists(skill_file) {
+            let content = try { std.sys.Fs.read_text(skill_file)? } catch { _ => { continue } }
+            let meta = parse_frontmatter(content)
+            let skill_name = if meta.0.len() > 0 { meta.0 } else { entry.name.clone() }
+            out.push(SkillEntry {
+                name: skill_name,
+                description: meta.1,
+                agent: label.clone(),
+                path: skill_file,
+            })
+        }
+    }
+}
+
+fn build_report(roots_count: u64, skills: Vec<SkillEntry>) -> ScanReport {
+    let groups = Map.new<str, Vec<str>>()
+    for s in skills {
+        let list = groups.remove(s.name).unwrap_or(Vec.new<str>())
+        list.push(s.agent.clone())
+        groups.insert(s.name.clone(), list)
+    }
+    let names = Vec.new<str>()
+    for k in groups.keys_view() { names.push(k.clone()) }
+    names.sort()
+    let conflicts = Vec.new<SkillConflict>()
+    let conflict_total: u64 = 0
+    for name in names {
+        if groups.lookup(name) is .Some(agents) {
+            let copies = agents.len()
+            let extra = extra_count(copies)
+            if extra > 0u64 {
+                conflict_total = conflict_total + 1u64
+                conflicts.push(SkillConflict {
+                    name: name.clone(),
+                    copies: copies,
+                    extra: extra,
+                    severity: classify(extra),
+                    agents: agents,
+                })
+            }
+        }
+    }
+    let unique_n = names.len()
+    let found_n = skills.len()
+    ScanReport {
+        engine: "chopux-blood-0.0.25",
+        roots_scanned: roots_count,
+        skills_found: found_n,
+        unique_names: unique_n,
+        conflicts_count: conflict_total,
+        conflicts: conflicts,
+    }
+}
+
+fn format_human(report: ScanReport) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("chopux-blood 0.1.0 (Blood 0.0.25)\n")
+    buf.push_str("roots=")
+    buf.push_u64(report.roots_scanned)
+    buf.push_str(" skills=")
+    buf.push_u64(report.skills_found)
+    buf.push_str(" unique=")
+    buf.push_u64(report.unique_names)
+    buf.push_str(" conflicts=")
+    buf.push_u64(report.conflicts_count)
+    buf.push_str("\n")
+    for c in report.conflicts {
+        buf.push_str("[")
+        buf.push_str(c.severity)
+        buf.push_str("] ")
+        buf.push_str(c.name)
+        buf.push_str(" (copies=")
+        buf.push_u64(c.copies)
+        buf.push_str(", extra=")
+        buf.push_u64(c.extra)
+        buf.push_str(")\n")
+    }
+    try { buf.to_str()? } catch { _ => "" }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let as_json = false
+        let roots = Vec.new<str>()
+        for a in args {
+            if a == "--json" {
+                as_json = true
+            } else {
+                roots.push(a.clone())
+            }
+        }
+        let skills = Vec.new<SkillEntry>()
+        for r in roots {
+            scan_root(r, mut skills)
+        }
+        let report = build_report(roots.len(), skills)
+        let text = if as_json {
+            let enc = std.json.encode(report)
+            "$enc\n"
+        } else {
+            format_human(report)
+        }
+        std.sys.Stdio.write_out(text)?
+    }
+}
+
+test "parse frontmatter ok" {
+    let md = "---\nname: \"review-code\"\ndescription: 'Checks diffs'\n---\n# Body\n"
+    let meta = parse_frontmatter(md)
+    assert meta.0 == "review-code"
+    assert meta.1 == "Checks diffs"
+}
+
+test "parse malformed returns empty" {
+    let meta = parse_frontmatter("# no frontmatter here\n")
+    assert meta.0 == ""
+    assert meta.1 == ""
+}
+
+test "build report conflicts sorted" {
+    let skills = Vec.new<SkillEntry>()
+    skills.push(SkillEntry { name: "review", description: "", agent: "opencode", path: "a" })
+    skills.push(SkillEntry { name: "deploy", description: "", agent: "claude", path: "b" })
+    skills.push(SkillEntry { name: "review", description: "", agent: "claude", path: "c" })
+    skills.push(SkillEntry { name: "format", description: "", agent: "gemini", path: "d" })
+    skills.push(SkillEntry { name: "deploy", description: "", agent: "codex", path: "e" })
+    skills.push(SkillEntry { name: "review", description: "", agent: "codex", path: "f" })
+    let r = build_report(3u64, skills)
+    assert r.skills_found == 6u64
+    assert r.unique_names == 3u64
+    assert r.conflicts_count == 2u64
+    assert r.conflicts[0].name == "deploy"
+    assert r.conflicts[0].severity == "revisar"
+    assert r.conflicts[1].name == "review"
+    assert r.conflicts[1].severity == "critico"
+}
+
+test "memfs recursive scan" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("opencode/review")?
+        std.sys.Fs.make_dir_all("claude/review")?
+        std.sys.Fs.make_dir_all("claude/format")?
+        std.sys.write_text("opencode/review/SKILL.md", "---\nname: review\ndescription: A\n---\n")?
+        std.sys.write_text("claude/review/SKILL.md", "---\nname: review\ndescription: B\n---\n")?
+        std.sys.write_text("claude/format/SKILL.md", "---\nname: format\ndescription: C\n---\n")?
+        let skills = Vec.new<SkillEntry>()
+        scan_root("opencode", mut skills)
+        scan_root("claude", mut skills)
+        let r = build_report(2u64, skills)
+        assert r.skills_found == 3u64
+        assert r.conflicts_count == 1u64
+        assert r.conflicts[0].name == "review"
+    }
+}
