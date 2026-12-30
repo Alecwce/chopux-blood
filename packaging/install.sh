@@ -1,11 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+NO_DESKTOP="${CHOPUX_BLOOD_NO_DESKTOP:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    --no-desktop) NO_DESKTOP="1" ;;
+    -h|--help)
+      echo "Uso: $0 [--no-desktop]"
+      echo "  --no-desktop  Instala solo el binario sin la entrada .desktop"
+      exit 0
+      ;;
+    *)
+      echo "Argumento desconocido: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${INSTALL_DIR:-${HOME}/.local/bin}"
 BIN_NAME="chopux-blood"
 REPO="Alecwce/chopux-blood"
 SRC_DIR="${SCRIPT_DIR}"
+TMPD=""
+TMP_DESKTOP=""
+cleanup() {
+  if [[ -n "${TMPD}" ]]; then rm -rf "${TMPD}"; fi
+  if [[ -n "${TMP_DESKTOP}" ]]; then rm -f "${TMP_DESKTOP}"; fi
+}
+trap cleanup EXIT
 
 mkdir -p "${INSTALL_DIR}"
 
@@ -27,7 +50,6 @@ else
   fi
   VERSION="${CHOPUX_BLOOD_VERSION:-latest}"
   TMPD="$(mktemp -d)"
-  trap 'rm -rf "${TMPD}"' EXIT
   if [[ "${VERSION}" == "latest" ]]; then
     TAG="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
   else
@@ -53,7 +75,7 @@ else
 fi
 
 install_launcher() {
-  if [[ "${CHOPUX_BLOOD_NO_DESKTOP:-0}" == "1" ]]; then
+  if [[ "${NO_DESKTOP}" == "1" ]]; then
     return 0
   fi
   if [[ ! -f "${SRC_DIR}/chopux-blood.desktop" || ! -f "${SRC_DIR}/chopux-blood-launcher" ]]; then
@@ -72,6 +94,7 @@ install_launcher() {
   sed "s|^Exec=.*|Exec=\"${INSTALL_DIR}/chopux-blood-launcher\"|" "${SRC_DIR}/chopux-blood.desktop" > "${TMP_DESKTOP}"
   install -m 0644 "${TMP_DESKTOP}" "${DESKTOP_DIR}/chopux-blood.desktop"
   rm -f "${TMP_DESKTOP}"
+  TMP_DESKTOP=""
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "${DESKTOP_DIR}" >/dev/null 2>&1 || true
   fi

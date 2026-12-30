@@ -174,6 +174,152 @@ fn apply_openai(raw: str, mut meta: Metadata) {
     yaml_fields(lines, 0, lines.len(), true, mut meta)
 }
 
+struct MetadataFinding {
+    code: str,
+    message: str,
+}
+
+fn has_control_chars(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32 && b != 9 && b != 10 && b != 13 { return true }
+        if b == 127 { return true }
+        if b == 194 && i + 1 < s.len() && s.byte(i + 1) < 160 { return true }
+        i += 1
+    }
+    false
+}
+
+fn has_unclosed_quote(raw: str) -> bool {
+    if raw.len() < 1 { return false }
+    let q = raw.byte(0)
+    if q != 34 && q != 39 { return false }
+    let i = 1u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == q {
+            if q == 39 && i + 1 < raw.len() && raw.byte(i + 1) == 39 {
+                i += 2
+                continue
+            }
+            return false
+        }
+        if q == 34 && b == 92 && i + 1 < raw.len() {
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    true
+}
+
+fn validate_yaml_lines(lines: Vec<str>, side: bool, mut findings: Vec<MetadataFinding>) -> Option<bool> {
+    let allow_implicit: Option<bool> = .None
+    let section = ""
+    let child_level = 0u64
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        let trimmed = line.trim()
+        let level = indent(line)
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        if level == 0 {
+            section = ""
+            child_level = 0
+        } else {
+            if !section.is_empty() && child_level == 0 { child_level = level }
+            if section.is_empty() || level != child_level { continue }
+        }
+        if trimmed.starts_with("- ") { continue }
+        let split = level
+        while split < line.len() && line.byte(split) != 58 { split += 1 }
+        if split == line.len() {
+            findings.push(MetadataFinding { code: "yaml_syntax", message: "Línea YAML sin separador ':' : $trimmed" })
+            continue
+        }
+        let key = slice(line, level, split).trim()
+        let raw = slice(line, split + 1, line.len()).trim()
+        if key.is_empty() {
+            findings.push(MetadataFinding { code: "yaml_key", message: "Clave YAML vacía" })
+            continue
+        }
+        if has_unclosed_quote(raw) {
+            findings.push(MetadataFinding { code: "yaml_quote", message: "Comilla sin cerrar en la clave '$key'" })
+        }
+        let value = scalar(raw)
+        if level == 0 && value.is_empty() && (key == "policy" || (side && key == "interface")) {
+            section = key.clone()
+            continue
+        }
+        if (raw.starts_with("|") || raw.starts_with(">")) && value.len() <= 2 {
+            let skipped = block(lines, i, lines.len(), level, value)
+            i = skipped.1
+            continue
+        }
+        if key == "allow_implicit_invocation" || key == "allow-implicit-invocation" {
+            if value != "true" && value != "false" {
+                findings.push(MetadataFinding { code: "invalid_bool", message: "Valor booleano inválido para '$key': '$value'" })
+            } else {
+                allow_implicit = .Some(value == "true")
+            }
+        } else if !side && level == 0 {
+            if key == "name" && value.is_empty() {
+                findings.push(MetadataFinding { code: "empty_name", message: "El campo 'name' está vacío en frontmatter" })
+            } else if key == "alwaysApply" || key == "always_apply" ||
+                key == "disable-model-invocation" || key == "disable_model_invocation" ||
+                key == "user-invoked" || key == "user_invoked" {
+                if value != "true" && value != "false" {
+                    findings.push(MetadataFinding { code: "invalid_bool", message: "Valor booleano inválido para '$key': '$value'" })
+                }
+            }
+        }
+    }
+    allow_implicit
+}
+
+fn validate_metadata(raw: str, format: str, meta: Metadata) -> Vec<MetadataFinding> {
+    let findings = Vec.new<MetadataFinding>()
+    let start = if raw.starts_with("﻿") { 3u64 } else { 0u64 }
+    let offset = start
+    if offset < raw.len() {
+        let first_line = next_line(raw, mut offset).trim()
+        if first_line == "---" {
+            let parsed = yaml_lines(raw, offset, true)
+            if !parsed.1 {
+                findings.push(MetadataFinding { code: "unclosed_frontmatter", message: "Frontmatter YAML iniciado con '---' sin cierre '---' o '...'" })
+            } else {
+                let _ = validate_yaml_lines(parsed.0, false, mut findings)
+            }
+        } else if format == "mdc" {
+            findings.push(MetadataFinding { code: "missing_frontmatter", message: "Regla .mdc sin frontmatter YAML" })
+        }
+    } else {
+        findings.push(MetadataFinding { code: "empty_file", message: "Archivo vacío" })
+    }
+    if has_control_chars(meta.name) {
+        findings.push(MetadataFinding { code: "control_chars", message: "El nombre contiene caracteres de control" })
+    }
+    if has_control_chars(meta.description) {
+        findings.push(MetadataFinding { code: "control_chars", message: "La descripción contiene caracteres de control" })
+    }
+    findings
+}
+
+fn validate_openai_yaml(raw: str, fm_mode: str, fm_source: str) -> Vec<MetadataFinding> {
+    let findings = Vec.new<MetadataFinding>()
+    let offset = if raw.starts_with("﻿") { 3u64 } else { 0u64 }
+    let lines = yaml_lines(raw, offset, false).0
+    let allow = validate_yaml_lines(lines, true, mut findings)
+    if allow is .Some(allowed) && fm_source == "frontmatter" {
+        if fm_mode == "user-invoked" && allowed {
+            findings.push(MetadataFinding { code: "policy_conflict", message: "frontmatter restringe invocación implícita pero agents/openai.yaml la permite" })
+        }
+    }
+    findings
+}
+
 fn parse_frontmatter(raw: str) -> Metadata {
     let meta = Metadata { name: "", description: "", globs: "", always_apply: "", invocation_mode: "model-invoked", invocation_source: "default" }
     let start = if raw.starts_with("﻿") { 3u64 } else { 0u64 }

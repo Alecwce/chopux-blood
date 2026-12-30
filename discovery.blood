@@ -83,16 +83,67 @@ fn discover_roots(home: Option<str>, cwd: Option<str>, include_local: bool) -> (
     (roots, issues)
 }
 
+fn io_kind_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found"
+        .Denied => "permission denied"
+        .NotPermitted => "operation not permitted"
+        .Exists => "already exists"
+        .NotDir => "not a directory"
+        .IsDir => "is a directory"
+        .NotEmpty => "directory not empty"
+        .Invalid => "invalid path or argument"
+        .TimedOut => "timed out"
+        .BrokenPipe => "broken pipe"
+        .UnexpectedEof => "unexpected EOF"
+        .WouldBlock => "would block"
+        .Other { code } => "os error $code"
+    }
+}
+
+fn io_kind_issue(kind: std.sys.IoKind, path: str, action: str) -> ScanIssue {
+    let issue_kind = match kind {
+        .Denied => "permission_denied"
+        .NotPermitted => "permission_denied"
+        .NotDir => "not_dir"
+        _ => "io"
+    }
+    ScanIssue { kind: issue_kind, path: path.clone(), detail: "$action (${io_kind_label(kind)})" }
+}
+
+fn is_symlink_entry(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(path)?.kind == std.sys.FileKind.Symlink } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn is_broken_symlink(path: str) -> bool needs { std.sys.Fs } {
+    if !is_symlink_entry(path) { return false }
+    try {
+        let canonical = std.sys.Fs.resolve(path)?
+        let _ = std.sys.Fs.stat(canonical)?
+        false
+    } catch {
+        std.sys.IoError { kind, .. } => kind == std.sys.IoKind.NotFound
+    }
+}
+
 // A dangling symlink also returns NotFound, but still has a directory entry.
 fn optional_path(base: str, relative: str) -> bool needs { std.sys.Fs } {
     if base.is_empty() { return false }
     let parent = base.clone()
     for part in relative.split("/") {
+        if part.is_empty() { continue }
         let path = std.path.join(parent, part)
         try {
-            let canonical = std.sys.Fs.resolve(path)?
-            let st = std.sys.Fs.stat(canonical)?
-            if st.kind != std.sys.FileKind.Dir { return true }
+            let st = std.sys.Fs.lstat(path)?
+            if st.kind == std.sys.FileKind.Symlink {
+                let canonical = std.sys.Fs.resolve(path)?
+                let target_st = std.sys.Fs.stat(canonical)?
+                if target_st.kind != std.sys.FileKind.Dir { return true }
+            } else if st.kind != std.sys.FileKind.Dir {
+                return true
+            }
         } catch {
             std.sys.IoError { kind, .. } => {
                 if kind != std.sys.IoKind.NotFound { return true }
@@ -125,6 +176,12 @@ fn probe(base: str, relative: str, agent: str, mut roots: Vec<DiscoveredRoot>, m
             issues.push(ScanIssue { kind: "not_dir", path: path.clone(), detail: "Expected a directory" })
         }
     } catch {
-        std.sys.IoError { .. } => issues.push(ScanIssue { kind: "io", path: path.clone(), detail: "Cannot inspect root" })
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound && is_symlink_entry(path) {
+                issues.push(ScanIssue { kind: "broken_link", path: path.clone(), detail: "Broken symbolic link" })
+            } else {
+                issues.push(io_kind_issue(kind, path, "Cannot inspect root"))
+            }
+        }
     }
 }

@@ -10,9 +10,50 @@ pub struct SyncReport {
     schema_version: u64, engine: str, mode: str, dry_run: bool, hub: str, targets: Vec<str>,
     planned_count: u64, applied_count: u64, skipped_count: u64, errors_count: u64,
     actions: Vec<SyncAction>, issues: Vec<ScanIssue>,
+    plan_id: str, expected_plan_id: str, plan_valid: bool,
+    backups_kept: Vec<str>, rolled_back_count: u64,
 }
 
 const MAX_TREE_FILE_BYTES: u64 = 67108864
+const MAX_TREE_DEPTH: u64 = 16
+
+struct SyncOptions {
+    home: str,
+    hub: str,
+    targets: str,
+    sources: Vec<DiscoveredRoot>,
+    expected_plan_id: str,
+    keep_backups: bool,
+    max_files: u64,
+}
+
+fn sync_options(home: str, hub: str, targets: str, sources: Vec<DiscoveredRoot>) -> SyncOptions {
+    SyncOptions {
+        home: home.clone(), hub: hub.clone(), targets: targets.clone(),
+        sources: sources.clone(), expected_plan_id: "", keep_backups: false,
+        max_files: MAX_FILES,
+    }
+}
+
+struct PlannedOp {
+    action_index: u64,
+    kind: str,
+    target: str,
+    source: str,
+    source_digest: str,
+    target_digest: str,
+}
+
+struct AppliedOp {
+    action_index: u64,
+    kind: str,
+    target: str,
+    backup: str,
+    source: str,
+    source_digest: str,
+    backup_id: str,
+    backup_digest: str,
+}
 
 fn digest_fd(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let st = std.sys.Fs.stat_fd(fd)?
@@ -35,7 +76,8 @@ fn digest_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } 
     hash
 }
 
-fn equal_tree(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+fn equal_tree_depth(a: str, b: str, depth: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > MAX_TREE_DEPTH { return false }
     let left = std.sys.Fs.list(a)?
     let right = std.sys.Fs.list(b)?
     if left.len() != right.len() { return false }
@@ -47,7 +89,7 @@ fn equal_tree(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErr
         let p = std.path.join(a, x.name)
         let q = std.path.join(b, x.name)
         if x.kind == std.sys.FileKind.Dir {
-            if !equal_tree(p, q)? { return false }
+            if !equal_tree_depth(p, q, depth + 1)? { return false }
         } else if x.kind == std.sys.FileKind.File {
             let hash = digest_file(p)?
             if hash.is_empty() || hash != digest_file(q)? { return false }
@@ -56,68 +98,446 @@ fn equal_tree(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoErr
     true
 }
 
-fn sync_error(mut r: SyncReport, path: str, detail: str) {
-    r.errors_count += 1
-    r.issues.push(ScanIssue { path: path.clone(), kind: "io", detail: detail.clone() })
+fn equal_tree(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    equal_tree_depth(a, b, 0)?
 }
 
-fn install_link(mut r: SyncReport, mut a: SyncAction) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let backup = "${a.target}.chopux-bak"
-    let replace = a.kind == "dedupe_symlink"
-    if replace {
-        let parts = a.target.split("/")
-        let leaf = parts[parts.len()-1]
-        let parent = slice(a.target, 0, a.target.len()-leaf.len())
-        if optional_path(parent, "$leaf.chopux-bak") {
-            sync_error(mut r, backup, "Ya existe el respaldo")
-            return
+fn tree_digest_depth(dir: str, depth: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > MAX_TREE_DEPTH { return "" }
+    let entries = std.sys.Fs.list(dir)?
+    let rows = Vec.new<str>()
+    for x in entries {
+        let p = std.path.join(dir, x.name)
+        if x.kind == std.sys.FileKind.Dir {
+            let sub = tree_digest_depth(p, depth + 1)?
+            if sub.is_empty() { return "" }
+            rows.push("D:${x.name}:$sub")
+        } else if x.kind == std.sys.FileKind.File {
+            let hash = digest_file(p)?
+            if hash.is_empty() { return "" }
+            rows.push("F:${x.name}:$hash")
+        } else if x.kind == std.sys.FileKind.Symlink {
+            let link_target = try { std.sys.Fs.read_link(p)? } catch {
+                std.sys.IoError { .. } => "unreadable"
+            }
+            rows.push("L:${x.name}:$link_target")
+        } else {
+            rows.push("O:${x.name}")
         }
-        std.sys.Fs.rename(a.target, backup)?
     }
-    try { std.sys.Fs.symlink(a.source, a.target)? } catch {
-        std.sys.IoError { .. } => {
-            sync_error(mut r, a.target, "No se pudo crear el enlace")
-            if replace {
-                try { std.sys.Fs.rename(backup, a.target)? } catch {
-                    std.sys.IoError { .. } => sync_error(mut r, backup, "Restauración fallida, recuperar respaldo")
+    rows.sort()
+    let buf = std.bytes.Bytes.new()
+    for row in rows {
+        buf.push_str(row)
+        buf.push_byte(10u8)
+    }
+    std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+}
+
+fn tree_digest(dir: str) -> str needs { std.sys.Fs } {
+    try { tree_digest_depth(dir, 0)? } catch {
+        std.sys.IoError { kind, .. } => "err:${io_kind_label(kind)}"
+    }
+}
+
+fn is_valid_digest(d: str) -> bool {
+    is_hex64(d)
+}
+
+// Fail-closed: returns true for any entry (including broken symlinks) or non-NotFound error.
+fn entry_exists_nofollow(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind != std.sys.IoKind.NotFound
+    }
+}
+
+fn is_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let digit = b >= 48 && b <= 57
+        let lower_hex = b >= 97 && b <= 102
+        if !digit && !lower_hex { return false }
+    }
+    true
+}
+
+fn skill_dir_of(file: str) -> Option<str> {
+    if !file.ends_with("/SKILL.md") { return .None }
+    try { .Some(std.path.parent(file)?) } catch {
+        std.NotFound { .. } => .None
+    }
+}
+
+fn is_known_agent(agent: str) -> bool {
+    for spec in home_root_specs() {
+        if spec.agent == agent { return true }
+    }
+    false
+}
+
+fn target_state_stamp(target: str) -> str needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(target)?
+        if st.kind == std.sys.FileKind.Symlink {
+            let dest = try { std.sys.Fs.read_link(target)? } catch {
+                std.sys.IoError { kind, .. } => "err:${io_kind_label(kind)}"
+            }
+            "symlink:$dest"
+        } else if st.kind == std.sys.FileKind.Dir {
+            "dir:${file_identity(st, target)}:${tree_digest(target)}"
+        } else if st.kind == std.sys.FileKind.File {
+            let hash = try { digest_file(target)? } catch {
+                std.sys.IoError { kind, .. } => "err:${io_kind_label(kind)}"
+            }
+            "file:${file_identity(st, target)}:${st.len}:$hash"
+        } else {
+            "other:${file_identity(st, target)}"
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { "absent" }
+            else { "error:${io_kind_label(kind)}" }
+        }
+    }
+}
+
+fn sync_error_kind(mut r: SyncReport, kind: str, path: str, detail: str) {
+    r.errors_count += 1
+    r.issues.push(ScanIssue { path: path.clone(), kind: kind.clone(), detail: detail.clone() })
+}
+
+fn sync_error(mut r: SyncReport, path: str, detail: str) {
+    sync_error_kind(mut r, "io", path, detail)
+}
+
+fn is_expected_symlink(target: str, expected_source: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(target)?
+        if st.kind != std.sys.FileKind.Symlink { return false }
+        let actual = std.sys.Fs.read_link(target)?
+        actual == expected_source
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn strip_trailing_slash(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == 47 { end -= 1 }
+    if end == path.len() { path.clone() } else { slice(path, 0, end) }
+}
+
+fn canonical_dir_or_norm(path: str) -> str needs { std.sys.Fs } {
+    let clean = strip_trailing_slash(path)
+    let resolved = try { std.sys.Fs.resolve(clean)? } catch {
+        std.sys.IoError { .. } => std.path.normalize(clean)
+    }
+    strip_trailing_slash(resolved)
+}
+
+// Strict ancestor check by canonical path equality (never prefix substring matching).
+fn is_descendant_of(path: str, root: str) -> bool needs { std.sys.Fs } {
+    let canon_root = canonical_dir_or_norm(root)
+    if canon_root.is_empty() { return false }
+    let cur = strip_trailing_slash(std.path.normalize(path))
+    let first_parent = try { std.path.parent(cur)? } catch {
+        std.NotFound { .. } => return false
+    }
+    cur = canonical_dir_or_norm(first_parent)
+    let steps = 0u64
+    while steps < 64 {
+        if cur == canon_root { return true }
+        let next = try { std.path.parent(cur)? } catch {
+            std.NotFound { .. } => return false
+        }
+        let next_clean = strip_trailing_slash(next)
+        if next_clean == cur || next_clean.is_empty() { return false }
+        cur = next_clean
+        steps += 1
+    }
+    false
+}
+
+fn is_path_in_allowed_roots(path: str, allowed_roots: Vec<str>) -> bool needs { std.sys.Fs } {
+    for root in allowed_roots {
+        if is_descendant_of(path, root) { return true }
+    }
+    false
+}
+
+fn is_dir_with_digest(path: str, expected_id: str, expected_digest: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if st.kind != std.sys.FileKind.Dir { return false }
+    if !expected_id.is_empty() && file_identity(st, path) != expected_id { return false }
+    if !is_valid_digest(expected_digest) { return false }
+    tree_digest(path) == expected_digest
+}
+
+// Restores a backup only when the target slot is vacant and the backup matches
+// its recorded identity and digest. Note: Blood 0.0.25 std.sys.Fs lacks
+// RENAME_NOREPLACE, so a narrow TOCTOU window remains between the lstat check
+// and rename() if an external actor races on the same directory.
+priv fn restore_backup_if_vacant(mut r: SyncReport, op: AppliedOp) -> bool needs { std.sys.Fs } {
+    if entry_exists_nofollow(op.target) {
+        r.backups_kept.push(op.backup.clone())
+        sync_error_kind(mut r, "rollback_failed", op.backup, "El destino está ocupado; se conservan destino y respaldo")
+        return false
+    }
+    if !op.backup_id.is_empty() || is_valid_digest(op.backup_digest) {
+        if !is_dir_with_digest(op.backup, op.backup_id, op.backup_digest) {
+            r.backups_kept.push(op.backup.clone())
+            sync_error_kind(mut r, "rollback_failed", op.backup, "El respaldo cambió externamente o no es verificable; se conserva")
+            return false
+        }
+    }
+    try {
+        std.sys.Fs.rename(op.backup, op.target)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            r.backups_kept.push(op.backup.clone())
+            sync_error_kind(mut r, "rollback_failed", op.backup, "Restauración fallida (${io_kind_label(kind)}); recuperar respaldo manualmente")
+            false
+        }
+    }
+}
+
+priv fn cleanup_backups(mut r: SyncReport, journal: Vec<AppliedOp>, keep_backups: bool) needs { std.sys.Fs } {
+    for op in journal {
+        if op.backup.is_empty() { continue }
+        if keep_backups {
+            r.backups_kept.push(op.backup.clone())
+            continue
+        }
+        if !is_expected_symlink(op.target, op.source) {
+            r.backups_kept.push(op.backup.clone())
+            sync_error_kind(mut r, "backup_cleanup", op.backup, "Enlace sustituido o ausente en '${op.target}'; respaldo conservado")
+            continue
+        }
+        if !is_dir_with_digest(op.source, "", op.source_digest) {
+            r.backups_kept.push(op.backup.clone())
+            sync_error_kind(mut r, "backup_cleanup", op.backup, "Fuente desaparecida o modificada en '${op.source}'; respaldo conservado")
+            continue
+        }
+        if !is_dir_with_digest(op.backup, op.backup_id, op.backup_digest) {
+            r.backups_kept.push(op.backup.clone())
+            sync_error_kind(mut r, "backup_cleanup", op.backup, "Respaldo modificado o sustituido en '${op.backup}'; conservado para revisión")
+            continue
+        }
+        try { std.sys.Fs.remove_tree(op.backup)? } catch {
+            std.sys.IoError { kind, .. } => {
+                r.backups_kept.push(op.backup.clone())
+                sync_error_kind(mut r, "backup_cleanup", op.backup, "Enlace aplicado, pero falló la limpieza del respaldo (${io_kind_label(kind)}); respaldo conservado")
+            }
+        }
+    }
+}
+
+priv fn rollback_journal(mut r: SyncReport, journal: Vec<AppliedOp>) needs { std.sys.Fs } {
+    let i = journal.len()
+    while i > 0 {
+        i -= 1
+        let op = journal[i]
+        if op.kind == "link_skill" {
+            if !is_expected_symlink(op.target, op.source) {
+                sync_error_kind(mut r, "rollback_failed", op.target, "No se revirtió el enlace porque cambió externamente")
+                continue
+            }
+            try {
+                std.sys.Fs.remove(op.target)?
+                r.actions[op.action_index].applied = false
+                r.rolled_back_count += 1
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    sync_error_kind(mut r, "rollback_failed", op.target, "No se pudo eliminar enlace al revertir (${io_kind_label(kind)})")
                 }
             }
-            return
-        }
-    }
-    a.applied = true
-    r.applied_count += 1
-    if replace {
-        try { std.sys.Fs.remove_tree(backup)? } catch {
-            std.sys.IoError { .. } => sync_error(mut r, backup, "Enlace aplicado, pero no se pudo borrar el respaldo")
-        }
-    }
-}
-
-priv fn action(mut r: SyncReport, item: SyncAction) needs { std.sys.Fs } {
-    let a = item.clone()
-    if a.kind.starts_with("skipped") { r.skipped_count += 1 }
-    else {
-        r.planned_count += 1
-        if !r.dry_run {
-            try { install_link(mut r, mut a)? } catch {
-                std.sys.IoError { .. } => sync_error(mut r, a.target, "Error al renombrar o limpiar respaldo")
+        } else if op.kind == "dedupe_symlink" {
+            if !is_expected_symlink(op.target, op.source) {
+                r.backups_kept.push(op.backup.clone())
+                sync_error_kind(mut r, "rollback_failed", op.backup, "Enlace modificado externamente; respaldo conservado")
+                continue
+            }
+            let removed = try {
+                std.sys.Fs.remove(op.target)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    r.backups_kept.push(op.backup.clone())
+                    sync_error_kind(mut r, "rollback_failed", op.backup, "No se pudo quitar enlace (${io_kind_label(kind)}); respaldo conservado")
+                    false
+                }
+            }
+            if !removed { continue }
+            if restore_backup_if_vacant(mut r, op) {
+                r.actions[op.action_index].applied = false
+                r.rolled_back_count += 1
             }
         }
     }
-    r.actions.push(a)
+    if r.applied_count >= r.rolled_back_count {
+        r.applied_count -= r.rolled_back_count
+    } else {
+        r.applied_count = 0
+    }
+}
+
+priv fn execute_sync_ops(mut r: SyncReport, ops: Vec<PlannedOp>, keep_backups: bool, allowed_write_roots: Vec<str>) needs { std.sys.Fs } {
+    let journal = Vec.new<AppliedOp>()
+    let failed = for op in ops {
+        let backup = "${op.target}.chopux-bak"
+        if !is_path_in_allowed_roots(op.target, allowed_write_roots) {
+            sync_error_kind(mut r, "target_forbidden", op.target, "Destino fuera de las raíces autorizadas; operación abortada")
+            break true
+        }
+        if !is_dir_with_digest(op.source, "", op.source_digest) {
+            sync_error_kind(mut r, "plan_stale", op.source, "La fuente cambió antes de aplicar; operación abortada")
+            break true
+        }
+        if op.kind == "dedupe_symlink" {
+            let tgt_is_dir = try {
+                std.sys.Fs.lstat(op.target)?.kind == std.sys.FileKind.Dir
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !tgt_is_dir {
+                sync_error_kind(mut r, "plan_stale", op.target, "El destino dejó de ser un directorio regular; operación abortada")
+                break true
+            }
+            let live_digest = tree_digest(op.target)
+            if !is_valid_digest(op.target_digest) || live_digest != op.target_digest || live_digest != op.source_digest {
+                sync_error_kind(mut r, "plan_stale", op.target, "El contenido del destino cambió antes de aplicar; operación abortada")
+                break true
+            }
+            let still_equal = try { equal_tree(op.source, op.target)? } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !still_equal {
+                sync_error_kind(mut r, "plan_stale", op.target, "Las carpetas dejaron de ser idénticas; operación abortada")
+                break true
+            }
+            if entry_exists_nofollow(backup) {
+                r.backups_kept.push(backup.clone())
+                sync_error_kind(mut r, "backup_exists", backup, "Ya existe el respaldo; operación abortada")
+                break true
+            }
+            let moved = try {
+                std.sys.Fs.rename(op.target, backup)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    sync_error(mut r, op.target, "No se pudo mover copia a respaldo (${io_kind_label(kind)})")
+                    false
+                }
+            }
+            if !moved { break true }
+            let backup_id = try {
+                let bak_st = std.sys.Fs.lstat(backup)?
+                file_identity(bak_st, backup)
+            } catch {
+                std.sys.IoError { kind, .. } => "unverified:${io_kind_label(kind)}"
+            }
+            let pending_op = AppliedOp {
+                action_index: op.action_index, kind: op.kind.clone(),
+                target: op.target.clone(), backup: backup, source: op.source.clone(),
+                source_digest: op.source_digest.clone(),
+                backup_id: backup_id, backup_digest: op.target_digest.clone(),
+            }
+            let linked = try {
+                std.sys.Fs.symlink(op.source, op.target)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    sync_error(mut r, op.target, "No se pudo crear el enlace (${io_kind_label(kind)})")
+                    let _ = restore_backup_if_vacant(mut r, pending_op)
+                    false
+                }
+            }
+            if !linked { break true }
+            r.actions[op.action_index].applied = true
+            r.applied_count += 1
+            journal.push(pending_op)
+        } else {
+            if entry_exists_nofollow(op.target) {
+                sync_error_kind(mut r, "target_exists", op.target, "El destino apareció antes de aplicar; no se sobrescribe")
+                break true
+            }
+            let linked = try {
+                std.sys.Fs.symlink(op.source, op.target)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    sync_error(mut r, op.target, "No se pudo crear el enlace (${io_kind_label(kind)})")
+                    false
+                }
+            }
+            if !linked { break true }
+            r.actions[op.action_index].applied = true
+            r.applied_count += 1
+            journal.push(AppliedOp {
+                action_index: op.action_index, kind: op.kind.clone(),
+                target: op.target.clone(), backup: "", source: op.source.clone(),
+                source_digest: op.source_digest.clone(),
+                backup_id: "", backup_digest: "",
+            })
+        }
+    } else { false }
+    if failed {
+        rollback_journal(mut r, journal)
+        return
+    }
+    cleanup_backups(mut r, journal, keep_backups)
+}
+
+priv fn record_action(mut r: SyncReport, item: SyncAction, mut ops: Vec<PlannedOp>, mut stamps: Vec<str>, source_digest: str, target_digest: str) needs { std.sys.Fs } {
+    let idx = r.actions.len()
+    let stamp = target_state_stamp(item.target)
+    let bak_stamp = if item.kind == "dedupe_symlink" {
+        if entry_exists_nofollow("${item.target}.chopux-bak") { "bak_exists" } else { "bak_absent" }
+    } else {
+        "bak_na"
+    }
+    stamps.push("${item.kind}|${item.skill}|${item.agent}|${item.target}|${item.source}|$stamp|$bak_stamp|$source_digest|$target_digest")
+    if item.kind.starts_with("skipped") {
+        r.skipped_count += 1
+    } else {
+        r.planned_count += 1
+        ops.push(PlannedOp {
+            action_index: idx, kind: item.kind.clone(),
+            target: item.target.clone(), source: item.source.clone(),
+            source_digest: source_digest.clone(), target_digest: target_digest.clone(),
+        })
+    }
+    r.actions.push(item.clone())
 }
 
 struct CanonicalSkill {
     name: str, source: str, paths: Vec<str>,
 }
 
-fn sync_group(mut r: SyncReport, name: str, paths: Vec<str>, diverged: bool, mut keepers: Vec<CanonicalSkill>) needs { std.sys.Fs } {
-    let source = paths[0].clone()
+priv fn sync_group(mut r: SyncReport, name: str, paths: Vec<str>, diverged: bool, has_target_filter: bool, allowed_write_roots: Vec<str>, mut keepers: Vec<CanonicalSkill>, mut ops: Vec<PlannedOp>, mut stamps: Vec<str>) needs { std.sys.Fs } {
+    let source = ""
     for p in paths {
-        if p.starts_with("${r.hub}/") { source = p.clone(); break }
+        if is_descendant_of(p, r.hub) { source = p.clone(); break }
     }
+    if source.is_empty() && has_target_filter {
+        for p in paths {
+            if !is_path_in_allowed_roots(p, allowed_write_roots) { source = p.clone(); break }
+        }
+    }
+    if source.is_empty() { source = paths[0].clone() }
     let unsafe_group = diverged
+    let src_digest = tree_digest(source)
+    if !is_valid_digest(src_digest) {
+        unsafe_group = true
+        sync_error(mut r, source, "No se pudo calcular el digest de la carpeta fuente")
+    }
     for p in paths {
         if p == source { continue }
         let equal = false
@@ -131,57 +551,171 @@ fn sync_group(mut r: SyncReport, name: str, paths: Vec<str>, diverged: bool, mut
         }
         if !equal {
             unsafe_group = true
-            action(mut r, SyncAction { kind: "skipped_diverged", skill: name.clone(), agent: detect_agent_from_path(p).clone(),
-                target: p.clone(), source: source.clone(), detail: "Contenido distinto o no verificable", applied: false })
+            let tgt_digest = tree_digest(p)
+            record_action(mut r, SyncAction { kind: "skipped_diverged", skill: name.clone(), agent: detect_agent_from_path(p).clone(),
+                target: p.clone(), source: source.clone(), detail: "Contenido distinto o no verificable", applied: false },
+                mut ops, mut stamps, src_digest, tgt_digest)
         }
     }
     if unsafe_group { return }
     for p in paths {
-        if p != source {
-            action(mut r, SyncAction { kind: "dedupe_symlink", skill: name.clone(), agent: detect_agent_from_path(p).clone(),
-                target: p.clone(), source: source.clone(), detail: "Carpetas idénticas", applied: false })
+        if p == source { continue }
+        if !is_path_in_allowed_roots(p, allowed_write_roots) { continue }
+        let backup = "${p}.chopux-bak"
+        if entry_exists_nofollow(backup) {
+            r.backups_kept.push(backup.clone())
+            sync_error_kind(mut r, "backup_exists", backup, "Ya existe el respaldo; revísalo antes de aplicar")
+            continue
         }
+        let tgt_digest = tree_digest(p)
+        if !is_valid_digest(tgt_digest) || tgt_digest != src_digest {
+            record_action(mut r, SyncAction { kind: "skipped_diverged", skill: name.clone(), agent: detect_agent_from_path(p).clone(),
+                target: p.clone(), source: source.clone(), detail: "Digest no verificable o distinto", applied: false },
+                mut ops, mut stamps, src_digest, tgt_digest)
+            continue
+        }
+        record_action(mut r, SyncAction { kind: "dedupe_symlink", skill: name.clone(), agent: detect_agent_from_path(p).clone(),
+            target: p.clone(), source: source.clone(), detail: "Carpetas idénticas", applied: false },
+            mut ops, mut stamps, src_digest, tgt_digest)
     }
     keepers.push(CanonicalSkill { name: name.clone(), source: source.clone(), paths: paths.clone() })
 }
 
-fn propagate(mut r: SyncReport, keeper: CanonicalSkill, destinations: Vec<DiscoveredRoot>, mut reserved: Set<str>) needs { std.sys.Fs } {
+fn propagate(mut r: SyncReport, keeper: CanonicalSkill, destinations: Vec<DiscoveredRoot>, mut reserved: Set<str>, mut ops: Vec<PlannedOp>, mut stamps: Vec<str>) needs { std.sys.Fs } {
     let source = keeper.source
     let name = keeper.name
+    let src_digest = tree_digest(source)
+    if !is_valid_digest(src_digest) {
+        sync_error(mut r, source, "No se pudo verificar la carpeta fuente antes de propagar")
+        return
+    }
     let parts = source.split("/")
     let folder = parts[parts.len()-1]
+    if folder.is_empty() { return }
     for dest in destinations {
         let target = std.path.join(dest.path, folder)
-        if optional_path(dest.path, folder) {
-            let resolved = try { std.sys.Fs.resolve(target)? } catch {
-                std.sys.IoError { .. } => "unresolved"
+        if entry_exists_nofollow(target) {
+            let broken = is_broken_symlink(target)
+            let resolved = if broken {
+                "unresolved"
+            } else {
+                try { std.sys.Fs.resolve(target)? } catch {
+                    std.sys.IoError { .. } => "unresolved"
+                }
             }
-            if !keeper.paths.contains(resolved) {
-                action(mut r, SyncAction { kind: "skipped_exists", skill: name.clone(), agent: dest.agent.clone(),
-                target: target.clone(), source: source.clone(), detail: "Destino ocupado", applied: false })
+            if broken || !keeper.paths.contains(resolved) {
+                let skip_kind = if broken { "skipped_broken_link" } else { "skipped_exists" }
+                let skip_detail = if broken { "Enlace simbólico roto en destino (protegido)" } else { "Destino ocupado" }
+                record_action(mut r, SyncAction { kind: skip_kind, skill: name.clone(), agent: dest.agent.clone(),
+                    target: target.clone(), source: source.clone(), detail: skip_detail, applied: false },
+                    mut ops, mut stamps, src_digest, "")
             }
         } else if !reserved.insert(target.clone()) {
-            action(mut r, SyncAction { kind: "skipped_exists", skill: name.clone(), agent: dest.agent.clone(),
-                target: target.clone(), source: source.clone(), detail: "Destino ya previsto", applied: false })
+            record_action(mut r, SyncAction { kind: "skipped_exists", skill: name.clone(), agent: dest.agent.clone(),
+                target: target.clone(), source: source.clone(), detail: "Destino ya previsto", applied: false },
+                mut ops, mut stamps, src_digest, "")
         } else {
-            action(mut r, SyncAction { kind: "link_skill", skill: name.clone(), agent: dest.agent.clone(),
-                target: target.clone(), source: source.clone(), detail: "Enlazar skill", applied: false })
+            record_action(mut r, SyncAction { kind: "link_skill", skill: name.clone(), agent: dest.agent.clone(),
+                target: target.clone(), source: source.clone(), detail: "Enlazar skill", applied: false },
+                mut ops, mut stamps, src_digest, "")
         }
     }
 }
 
-struct SyncOptions { home: str, hub: str, targets: str, sources: Vec<DiscoveredRoot> }
+fn compute_plan_id(r: SyncReport, roots: Vec<DiscoveredRoot>, inv: ScanReport, stamps: Vec<str>, keep_backups: bool, max_files: u64, selected_filter: Vec<str>) -> str needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("chopux-sync-plan-v1\n")
+    buf.push_str("mode=${r.mode}\nhub=${r.hub}\n")
+    buf.push_str("keep_backups=${if keep_backups { "true" } else { "false" }}\n")
+    buf.push_str("max_files=$max_files\n")
+    let filter_seen = Set.new<str>()
+    let sorted_filter = Vec.new<str>()
+    for f in selected_filter {
+        if filter_seen.insert(f.clone()) { sorted_filter.push(f.clone()) }
+    }
+    sorted_filter.sort()
+    for f in sorted_filter { buf.push_str("F:$f\n") }
+    let sorted_targets = r.targets.clone()
+    sorted_targets.sort()
+    for t in sorted_targets { buf.push_str("T:$t\n") }
+    let root_seen = Set.new<str>()
+    let root_rows = Vec.new<str>()
+    for rt in roots {
+        let canon = canonical_dir_or_norm(rt.path)
+        let row = "R:${rt.agent}|$canon"
+        if root_seen.insert(row.clone()) { root_rows.push(row) }
+    }
+    root_rows.sort()
+    for row in root_rows { buf.push_str("$row\n") }
+    let skill_rows = Vec.new<str>()
+    for s in inv.skills {
+        skill_rows.push("S:${s.agent}|${s.path}|${s.physical_id}|${s.content_sha256}|${s.invocation_mode}|${s.format}")
+    }
+    skill_rows.sort()
+    for row in skill_rows { buf.push_str("$row\n") }
+    let issue_rows = Vec.new<str>()
+    for i in inv.issues {
+        issue_rows.push("I:${i.kind}|${i.path}|${i.detail}")
+    }
+    issue_rows.sort()
+    for row in issue_rows { buf.push_str("$row\n") }
+    let action_rows = stamps.clone()
+    action_rows.sort()
+    for row in action_rows { buf.push_str("A:$row\n") }
+    std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+}
+
+fn load_plan_file(path: str) -> Option<SyncReport> needs { std.sys.Fs } {
+    let text = try { document(path)? } catch {
+        std.sys.IoError { .. } => { return .None }
+    }
+    let report = try { std.json.decode<SyncReport>(text)? } catch {
+        std.json.Bad { .. } => { return .None }
+    }
+    if report.schema_version != 1 || !report.dry_run || !report.plan_valid || report.errors_count > 0 || report.plan_id.is_empty() {
+        return .None
+    }
+    .Some(report)
+}
+
+fn add_allowed_root(mut allowed: Vec<str>, mut seen: Set<str>, path: str) needs { std.sys.Fs } {
+    let canon = canonical_dir_or_norm(path)
+    if canon.is_empty() { return }
+    let is_dir = try {
+        std.sys.Fs.stat(canon)?.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if is_dir && seen.insert(canon.clone()) {
+        allowed.push(canon)
+    }
+}
 
 priv fn sync_plan(options: SyncOptions, mode: str, apply: bool) -> SyncReport needs { std.sys.Fs } {
     let home = options.home
     let custom = options.hub
     let targets = options.targets
     let explicit = options.sources
+    let effective_max_files = if options.max_files == 0 { MAX_FILES } else { options.max_files }
+    let has_target_filter = !targets.is_empty()
     let roots = explicit.clone()
     let destinations = Vec.new<DiscoveredRoot>()
     let issues = Vec.new<ScanIssue>()
     let agents = Vec.new<str>()
-    let selected = targets.split(",")
+    let selected = Vec.new<str>()
+    if has_target_filter {
+        for raw_t in targets.split(",") {
+            let t = raw_t.trim()
+            if t.is_empty() { continue }
+            selected.push(t.clone())
+            if !is_known_agent(t) {
+                issues.push(ScanIssue { kind: "unknown_target", path: t.clone(), detail: "Agente de destino desconocido: $t" })
+            }
+        }
+        if selected.is_empty() {
+            issues.push(ScanIssue { kind: "invalid_targets", path: targets.clone(), detail: "El filtro --targets quedó vacío tras normalizarlo; indica al menos un agente válido" })
+        }
+    }
     if !home.is_empty() {
         for spec in home_root_specs() {
             if !spec.propagate { continue }
@@ -191,7 +725,7 @@ priv fn sync_plan(options: SyncOptions, mode: str, apply: bool) -> SyncReport ne
             probe(home, rel, agent, mut found, mut issues)
             for root in found {
                 if explicit.is_empty() { roots.push(root.clone()) }
-                if targets.is_empty() || selected.contains(agent) {
+                if !has_target_filter || selected.contains(agent) {
                     destinations.push(root.clone())
                     agents.push(agent.clone())
                 }
@@ -200,47 +734,106 @@ priv fn sync_plan(options: SyncOptions, mode: str, apply: bool) -> SyncReport ne
     }
     let hub = if custom.is_empty() { std.path.join(home, ".agents/skills") } else { custom.clone() }
     if !custom.is_empty() { roots.push(explicit_root(custom)) }
-    let inventory = scan_inventory(roots, issues, true, "", true)
-    let r = SyncReport { schema_version: 1u64, engine: "${APP_ENGINE}-${APP_VERSION}", mode: mode.clone(),
-        dry_run: !apply, hub: hub.clone(), targets: agents, planned_count: 0, applied_count: 0,
-        skipped_count: 0, errors_count: inventory.issues.len(), actions: [], issues: inventory.issues.clone() }
-    if roots.is_empty() && home.is_empty() { sync_error(mut r, "HOME", "Falta HOME") }
-    if r.errors_count > 0 { return r }
-    if !custom.is_empty() || optional_path(home, ".agents/skills") {
-        r.hub = try { std.sys.Fs.resolve(hub)? } catch {
-            std.sys.IoError { .. } => hub.clone()
+    let allowed_write_roots = Vec.new<str>()
+    let allowed_seen = Set.new<str>()
+    for dest in destinations {
+        add_allowed_root(mut allowed_write_roots, mut allowed_seen, dest.path)
+    }
+    if !has_target_filter {
+        for src_root in explicit {
+            add_allowed_root(mut allowed_write_roots, mut allowed_seen, src_root.path)
+        }
+        if !custom.is_empty() {
+            add_allowed_root(mut allowed_write_roots, mut allowed_seen, custom)
         }
     }
+    let inventory = scan_inventory_opts(roots, issues, true, "", true, false, effective_max_files)
+    let r = SyncReport {
+        schema_version: 1u64, engine: "${APP_ENGINE}-${APP_VERSION}", mode: mode.clone(),
+        dry_run: true, hub: hub.clone(), targets: agents, planned_count: 0, applied_count: 0,
+        skipped_count: 0, errors_count: inventory.issues.len(), actions: [], issues: inventory.issues.clone(),
+        plan_id: "", expected_plan_id: options.expected_plan_id.clone(), plan_valid: true,
+        backups_kept: [], rolled_back_count: 0,
+    }
+    if roots.is_empty() && home.is_empty() { sync_error(mut r, "HOME", "Falta HOME") }
+    if !custom.is_empty() || optional_path(home, ".agents/skills") {
+        r.hub = canonical_dir_or_norm(hub)
+    }
+    let ops = Vec.new<PlannedOp>()
+    let stamps = Vec.new<str>()
     let keepers = Vec.new<CanonicalSkill>()
     let seen = Set.new<str>()
-    for conflict in inventory.conflicts {
-        seen.insert(conflict.name.clone())
-        let paths = Vec.new<str>()
-        for file in conflict.paths {
-            paths.push(slice(file, 0, file.len()-9))
+    if r.errors_count == 0 {
+        for conflict in inventory.conflicts {
+            seen.insert(conflict.name.clone())
+            let paths = Vec.new<str>()
+            let bad_path = false
+            for file in conflict.paths {
+                if skill_dir_of(file) is .Some(dir) {
+                    paths.push(dir)
+                } else {
+                    sync_error(mut r, file, "Ruta de skill inesperada (se esperaba .../SKILL.md)")
+                    bad_path = true
+                }
+            }
+            if bad_path || paths.is_empty() { continue }
+            paths.sort()
+            sync_group(mut r, conflict.name, paths, conflict.status != "identical_copy", has_target_filter, allowed_write_roots, mut keepers, mut ops, mut stamps)
         }
-        paths.sort()
-        sync_group(mut r, conflict.name, paths, conflict.status != "identical_copy", mut keepers)
-    }
-    if mode == "sync" {
-        for skill in inventory.skills {
-            if !seen.insert(skill.name.clone()) { continue }
-            let dir = slice(skill.path, 0, skill.path.len()-9)
-            keepers.push(CanonicalSkill { name: skill.name.clone(), source: dir.clone(), paths: [dir] })
+        if mode == "sync" {
+            for skill in inventory.skills {
+                if !seen.insert(skill.name.clone()) { continue }
+                if skill_dir_of(skill.path) is .Some(dir) {
+                    keepers.push(CanonicalSkill { name: skill.name.clone(), source: dir.clone(), paths: [dir] })
+                } else {
+                    sync_error(mut r, skill.path, "Ruta de skill inesperada (se esperaba .../SKILL.md)")
+                }
+            }
+            keepers.sort_by { a, b => "${a.name}|${a.source}".cmp("${b.name}|${b.source}") }
+            let reserved = Set.new<str>()
+            for keeper in keepers { propagate(mut r, keeper, destinations, mut reserved, mut ops, mut stamps) }
         }
-        let reserved = Set.new<str>()
-        for keeper in keepers { propagate(mut r, keeper, destinations, mut reserved) }
     }
+    if r.errors_count > 0 { r.plan_valid = false }
+    r.plan_id = compute_plan_id(r, roots, inventory, stamps, options.keep_backups, effective_max_files, selected)
+    if !apply { return r }
+    if options.expected_plan_id.is_empty() {
+        r.plan_valid = false
+        sync_error_kind(mut r, "plan_required", "plan_id", "Se requiere plan_id del dry-run previo para aplicar cambios (ejecuta primero sin --apply y pasa --plan-id)")
+        return r
+    }
+    if !is_hex64(options.expected_plan_id) || options.expected_plan_id != r.plan_id {
+        r.plan_valid = false
+        sync_error_kind(mut r, "plan_stale", options.expected_plan_id, "El plan cambió desde la revisión (actual: ${r.plan_id}); solicita un nuevo dry-run / plan_sync")
+        return r
+    }
+    if r.errors_count > 0 { r.plan_valid = false; return r }
+    r.dry_run = false
+    execute_sync_ops(mut r, ops, options.keep_backups, allowed_write_roots)
     r
 }
 
 fn sync_text(r: SyncReport) -> str fails { std.Malformed } {
     let label = if r.dry_run { "DRY-RUN" } else { "APPLIED" }
-    let out = "$label ${r.mode} · ${r.planned_count} previstas · ${r.applied_count} aplicadas · ${r.skipped_count} omitidas · ${r.errors_count} errores\n"
+    let cleanup_pending = 0u64
+    for i in r.issues {
+        if i.kind == "backup_cleanup" || i.kind == "rollback_failed" { cleanup_pending += 1 }
+    }
+    let out = "$label ${r.mode} · ${r.planned_count} previstas · ${r.applied_count} aplicadas · ${r.rolled_back_count} revertidas · ${r.skipped_count} omitidas · ${r.errors_count} errores\n"
+    if !r.backups_kept.is_empty() {
+        out.push("respaldos_conservados: ${r.backups_kept.len()} · limpieza_pendiente: $cleanup_pending\n")
+    }
+    if !r.plan_id.is_empty() { out.push("plan_id: ${r.plan_id}\n") }
+    if !r.plan_valid { out.push("estado_plan: INVALIDO (no se aplicaron cambios)\n") }
     for a in r.actions {
         out.push("${a.kind} ${sanitized(a.skill)?} [${sanitized(a.agent)?}] ${sanitized(a.target)?} -> ${sanitized(a.source)?} (${a.detail})\n")
     }
-    for i in r.issues { out.push("${sanitized(i.path)?} · ${sanitized(i.detail)?}\n") }
-    if r.dry_run { out.push("Añade --apply para aplicar el plan.\n") }
+    for b in r.backups_kept {
+        out.push("[backup_kept] ${sanitized(b)?}\n")
+    }
+    for i in r.issues { out.push("[${sanitized(i.kind)?}] ${sanitized(i.path)?} · ${sanitized(i.detail)?}\n") }
+    if r.dry_run && r.plan_valid && r.errors_count == 0 && !r.plan_id.is_empty() {
+        out.push("Ejecuta con --apply --plan-id ${r.plan_id} para aplicar exactamente este plan.\n")
+    }
     out
 }

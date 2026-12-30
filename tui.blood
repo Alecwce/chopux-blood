@@ -804,14 +804,10 @@ fn tui_compute_diff(st: TuiState) -> str needs { std.sys.Fs } {
     let i = st.indices[st.selected]
     let conflict = st.report.conflicts[i]
     if !conflict.drift || conflict.paths.len() < 2 { return "" }
-    let left = try { std.sys.Fs.read_text(conflict.paths[0])? } catch {
-        std.sys.IoError { .. } => return ""
-        std.Malformed { .. } => return ""
-    }
-    let right = try { std.sys.Fs.read_text(conflict.paths[1])? } catch {
-        std.sys.IoError { .. } => return ""
-        std.Malformed { .. } => return ""
-    }
+    let left = read_skill_file_ro(conflict.paths[0]) ?? ""
+    if left.is_empty() { return "" }
+    let right = read_skill_file_ro(conflict.paths[1]) ?? ""
+    if right.is_empty() { return "" }
     let a = left.lines()
     let b = right.lines()
     let out = "${tui_short_hash(conflict.hashes[0])} -> ${tui_short_hash(conflict.hashes[conflict.hashes.len() - 1])}"

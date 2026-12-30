@@ -1,0 +1,173 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BLOOD_VERSION: "0.0.25"
+      BLOOD_ARCHIVE_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Ensure Clang and LLD are available
+        run: |
+          if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+          clang --version
+
+      - name: Download, verify SHA-256, and install Blood v0.0.25
+        run: |
+          ARCHIVE="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ARCHIVE}"
+          curl -fsSL -o "${RUNNER_TEMP}/${ARCHIVE}" "${URL}"
+          echo "${BLOOD_ARCHIVE_SHA256}  ${RUNNER_TEMP}/${ARCHIVE}" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/blood-v${BLOOD_VERSION}"
+          tar -xzf "${RUNNER_TEMP}/${ARCHIVE}" -C "${RUNNER_TEMP}/blood-v${BLOOD_VERSION}"
+          BIN_DIR="$(dirname "$(find "${RUNNER_TEMP}/blood-v${BLOOD_VERSION}" -maxdepth 3 -type f -name blood -perm -u+x | head -n 1)")"
+          test -n "${BIN_DIR}" && test -x "${BIN_DIR}/blood"
+          echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+          "${BIN_DIR}/blood" --version | grep -F "blood ${BLOOD_VERSION}"
+
+      - name: Check, lint, and test
+        run: |
+          blood check
+          blood lint
+          blood lint --dead --entry chopux_blood.main
+          blood test
+
+      - name: Build release binary
+        run: |
+          blood build chopux_blood.main --release --opt 3 --lto thin -o target/chopux-blood
+          ls -lh target/chopux-blood
+          ldd target/chopux-blood
+
+      - name: Smoke test CLI, MCP framing, doctor read-only, and all 4 JSON schemas
+        run: |
+          TMPD="$(mktemp -d)"
+          trap 'chmod -R u+rwx "$TMPD" 2>/dev/null || true; rm -rf "$TMPD"' EXIT
+          mkdir -p "$TMPD/xdg/config" "$TMPD/xdg/cache" "$TMPD/xdg/data" "$TMPD/home/.agents/skills/hello"
+          export HOME="$TMPD/home"
+          export XDG_CONFIG_HOME="$TMPD/xdg/config"
+          export XDG_CACHE_HOME="$TMPD/xdg/cache"
+          export XDG_DATA_HOME="$TMPD/xdg/data"
+
+          ./target/chopux-blood --version
+          ./target/chopux-blood --help >/dev/null
+          ./target/chopux-blood --completions bash >/dev/null
+          ./target/chopux-blood --completions zsh >/dev/null
+          ./target/chopux-blood --completions fish >/dev/null
+
+          printf -- '---\nname: hello\ndescription: CI smoke\n---\n# Hello\n' > "$HOME/.agents/skills/hello/SKILL.md"
+          ./target/chopux-blood --auto --no-local --json > "$TMPD/scan.json"
+          ./target/chopux-blood --auto --no-local --save-snapshot "$TMPD/snap.json" >/dev/null
+          ./target/chopux-blood --auto --no-local --diff "$TMPD/snap.json" --json > "$TMPD/diff.json"
+          ./target/chopux-blood doctor --auto --no-local --cache "$TMPD/missing-cache.json" --json > "$TMPD/doctor.json"
+          test ! -e "$TMPD/missing-cache.json"
+          printf '{broken-cache' > "$TMPD/pre-cache.json"
+          PRE_SHA="$(sha256sum "$TMPD/pre-cache.json" | awk '{print $1}')"
+          ./target/chopux-blood doctor --auto --no-local --cache "$TMPD/pre-cache.json" --json > "$TMPD/doctor-cache.json" || true
+          POST_SHA="$(sha256sum "$TMPD/pre-cache.json" | awk '{print $1}')"
+          test "$PRE_SHA" = "$POST_SHA"
+          ./target/chopux-blood --dedupe --json > "$TMPD/sync.json"
+
+          # MCP framing: oversized line (>256 KiB), invalid JSON, invalid UTF-8, notification, id:null, then valid ping
+          python3 - "$TMPD/mcp-in.bin" <<'PY'
+          import sys
+          from pathlib import Path
+          data = (
+              b'{"jsonrpc":"2.0","id":1,"method":"ping","pad":"' + b'x' * 270000 + b'"}\n'
+              + b'{not-json\n'
+              + b'\xff\xfe\n'
+              + b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+              + b'{"jsonrpc":"2.0","id":null,"method":"ping"}\n'
+              + b'{"jsonrpc":"2.0","id":42,"method":"ping"}\n'
+          )
+          Path(sys.argv[1]).write_bytes(data)
+          PY
+          ./target/chopux-blood --mcp < "$TMPD/mcp-in.bin" > "$TMPD/mcp-out.jsonl"
+
+          python3 - "$TMPD" <<'PY'
+          import json, sys
+          from pathlib import Path
+          tmp = Path(sys.argv[1])
+
+          def check_type(val, t):
+              if t == "object": return isinstance(val, dict)
+              if t == "array": return isinstance(val, list)
+              if t == "string": return isinstance(val, str)
+              if t == "integer": return isinstance(val, int) and not isinstance(val, bool)
+              if t == "boolean": return isinstance(val, bool)
+              if t == "null": return val is None
+              return True
+
+          def validate(name, data, schema_path, defs=None):
+              schema = json.loads(Path(schema_path).read_text()) if isinstance(schema_path, (str, Path)) else schema_path
+              defs = defs if defs is not None else schema.get("$defs", {})
+              if "$ref" in schema:
+                  ref = schema["$ref"]
+                  if ref.startswith("#/$defs/"):
+                      return validate(name, data, defs[ref.split("/")[-1]], defs)
+                  if ref.endswith("diff-report.v1.schema.json"):
+                      return validate(name, data, Path("schema/diff-report.v1.schema.json"))
+              if "oneOf" in schema:
+                  for opt in schema["oneOf"]:
+                      try:
+                          validate(name, data, opt, defs)
+                          return
+                      except AssertionError:
+                          pass
+                  raise AssertionError(f"{name}: failed oneOf")
+              if "const" in schema:
+                  assert data == schema["const"], f"{name}: expected {schema['const']}, got {data}"
+              if "enum" in schema:
+                  assert data in schema["enum"], f"{name}: {data} not in {schema['enum']}"
+              if "type" in schema:
+                  assert check_type(data, schema["type"]), f"{name}: expected {schema['type']}, got {type(data).__name__}"
+              if "minimum" in schema:
+                  assert data >= schema["minimum"], f"{name}: {data} < {schema['minimum']}"
+              if isinstance(data, dict):
+                  for req in schema.get("required", []):
+                      assert req in data, f"{name}: missing required field {req}"
+                  for k, prop in schema.get("properties", {}).items():
+                      if k in data:
+                          validate(f"{name}.{k}", data[k], prop, defs)
+              if isinstance(data, list) and "items" in schema:
+                  for idx, item in enumerate(data):
+                      validate(f"{name}[{idx}]", item, schema["items"], defs)
+
+          scan = json.loads((tmp / "scan.json").read_text())
+          diff_scan = json.loads((tmp / "diff.json").read_text())
+          doc = json.loads((tmp / "doctor.json").read_text())
+          sync = json.loads((tmp / "sync.json").read_text())
+          validate("scan", scan, "schema/scan-report.v1.schema.json")
+          validate("diff_scan", diff_scan, "schema/scan-report.v1.schema.json")
+          validate("diff", diff_scan["diff"], "schema/diff-report.v1.schema.json")
+          validate("doctor", doc, "schema/doctor-report.v1.schema.json")
+          validate("sync", sync, "schema/sync-report.v1.schema.json")
+          assert doc["read_only"] is True and doc["status"] == "healthy", doc
+          assert sync["dry_run"] is True and sync["plan_valid"] is True and len(sync["plan_id"]) == 64, sync
+
+          msgs = [json.loads(line) for line in (tmp / "mcp-out.jsonl").read_text().splitlines() if line.strip()]
+          assert len(msgs) == 5, msgs
+          assert msgs[0]["error"]["code"] == -32600, msgs[0]
+          assert msgs[1]["error"]["code"] == -32700, msgs[1]
+          assert msgs[2]["error"]["code"] == -32700, msgs[2]
+          assert msgs[3]["error"]["code"] == -32600, msgs[3]
+          assert msgs[4]["id"] == 42 and msgs[4]["result"] == {}, msgs[4]
+          print("CI smoke checks, MCP framing, doctor read-only, and all 4 JSON schemas OK")
+          PY

@@ -42,6 +42,15 @@
           "detail": { "type": "string" }
         }
       }
-    }
+    },
+    "plan_id": { "type": "string", "description": "SHA-256 hex digest binding the reviewed dry-run plan and filesystem state." },
+    "expected_plan_id": { "type": "string", "description": "plan_id supplied by the caller when applying." },
+    "plan_valid": { "type": "boolean", "description": "False when apply was refused due to missing or stale plan_id." },
+    "backups_kept": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Paths of .chopux-bak backups intentionally preserved or kept after uncertainty/rollback."
+    },
+    "rolled_back_count": { "type": "integer", "minimum": 0, "description": "Number of applied actions reverted during partial-failure rollback." }
   }
 }

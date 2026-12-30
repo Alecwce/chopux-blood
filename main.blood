@@ -9,14 +9,58 @@ priv fn ci_exit(report: ScanReport, conflict: bool, drift: bool, changes: bool) 
     0u8
 }
 
+priv fn usage_text() -> str {
+    let out = "Uso:\n"
+    out.push("  chopux-blood [OPCIONES] [--] [RAÍZ...]\n")
+    out.push("  chopux-blood doctor [--json] [--strict] [OPCIONES] [--] [RAÍZ...]\n\n")
+    out.push("Modos:\n")
+    out.push("  doctor               Diagnóstico de solo lectura (duplicados, divergencia, enlaces rotos, metadatos, permisos)\n")
+    out.push("  --auto               Autodescubrir raíces globales de agentes IA y raíces locales\n")
+    out.push("  --dedupe             Simular unificación de copias idénticas vía symlinks (dry-run por defecto)\n")
+    out.push("  --sync               Simular deduplicación y propagación entre agentes (dry-run por defecto)\n")
+    out.push("  --apply              Aplicar exactamente el plan revisado (exige --plan-id o --plan-file)\n")
+    out.push("  --tui                Interfaz interactiva en terminal (Andean Cyber-Loom)\n")
+    out.push("  --mcp                Servidor MCP por stdio (JSON-RPC 2.0: scan_skills, doctor, diff_snapshot, plan_sync, apply_sync)\n\n")
+    out.push("Opciones:\n")
+    out.push("  --plan-id ID         SHA-256 del plan dry-run validado antes de --apply\n")
+    out.push("  --plan-file FILE     Leer plan_id desde un SyncReport JSON dry-run guardado\n")
+    out.push("  --keep-backups       Conservar respaldos .chopux-bak tras aplicar con éxito\n")
+    out.push("  --hub DIR            Priorizar copias originales en DIR (por defecto ~/.agents/skills)\n")
+    out.push("  --targets LIST       Filtrar agentes destino (global,claude-code,cursor,codex,windsurf,amp,antigravity,opencode)\n")
+    out.push("  --max-files N        Límite de entradas escaneadas (por defecto 5000)\n")
+    out.push("  --json               Salida JSON v1 compatible\n")
+    out.push("  --skills             Incluir inventario completo de skills\n")
+    out.push("  --no-local           Omitir skills/ y .skills/ del directorio actual\n")
+    out.push("  --cache FILE         Usar caché incremental JSON (en doctor es estrictamente solo lectura)\n")
+    out.push("  --save-snapshot FILE Guardar snapshot JSON para --diff\n")
+    out.push("  --diff FILE          Comparar contra un snapshot JSON v1 previo\n")
+    out.push("  --fail-on-conflict   Salir con código 1 si hay conflictos\n")
+    out.push("  --fail-on-drift      Salir con código 1 si hay contenido divergente o invocation_mismatch\n")
+    out.push("  --fail-on-diff       Salir con código 1 si hay cambios respecto a --diff\n")
+    out.push("  --strict             En doctor, salir con código 1 ante advertencias\n")
+    out.push("  --completions SHELL  Imprimir autocompletado para bash, zsh o fish\n")
+    out.push("  -h, --help           Mostrar esta ayuda\n")
+    out.push("  -V, --version        Mostrar versión\n\n")
+    out.push("Códigos de salida: 0 limpio · 1 hallazgo/gate/error operativo · 2 uso inválido\n")
+    out
+}
+
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Poll.Live } {
-        let usage = "Uso: chopux-blood [--auto] [--dedupe|--sync] [--apply] [--hub DIR] [--targets LIST] [--json|--tui|--mcp] [--skills] [--no-local] [--cache FILE] [--save-snapshot FILE] [--diff FILE] [--fail-on-conflict] [--fail-on-drift] [--fail-on-diff] [-h|--help] [-V|--version] [--] [RAÍZ...]\n--dedupe enlaza copias idénticas. --sync también propaga skills. Simulación salvo --apply.\n--hub DIR prioriza originales (por defecto ~/.agents/skills). --targets global,codex,... filtra destinos. TUI s previsualiza.\n--mcp inicia un servidor MCP por stdio (JSON-RPC 2.0) con tools de solo lectura y apply_sync confirmable."
+        let usage = usage_text()
+        let doctor = false
         let dedupe = false
         let sync = false
         let apply = false
+        let strict = false
+        let keep_backups = false
         let hub = ""
         let targets = ""
+        let plan_id = ""
+        let plan_file = ""
+        let completions = ""
+        let max_files: u64 = MAX_FILES
+        let max_files_set = false
         let env_home: Option<str> = provide { std.sys.SystemEnv } { std.sys.Env.var("HOME") }
         let base = ""
         if env_home is .Some(h) { base = h.clone() }
@@ -36,82 +80,166 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let options = true
         let roots = Vec.new<DiscoveredRoot>()
         let args = provide { std.sys.SystemEnv } { std.os.args() }
-        for a in args {
+        for i in 0..args.len() {
+            let a = args[i]
             if !pending.is_empty() {
                 if a.is_empty() || a.starts_with("-") {
-                    std.sys.Stdio.eprintln("Falta valor para $pending")
+                    std.sys.Stdio.eprintln("Error: falta un valor válido para $pending")
                     return 2u8
                 }
                 if pending == "--hub" { hub = a.clone() }
                 else if pending == "--targets" { targets = a.clone() }
                 else if pending == "--cache" { cache = a.clone() }
                 else if pending == "--diff" { diff_path = a.clone() }
-                else { snapshot = a.clone() }
+                else if pending == "--plan-id" { plan_id = a.clone() }
+                else if pending == "--plan-file" { plan_file = a.clone() }
+                else if pending == "--completions" { completions = a.clone() }
+                else if pending == "--max-files" {
+                    let parsed = try { std.num.parse_u64(a)? } catch {
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("Error: --max-files espera un entero positivo (recibido: '$a')")
+                            return 2u8
+                        }
+                        std.Overflow { .. } => {
+                            std.sys.Stdio.eprintln("Error: --max-files fuera de rango (recibido: '$a')")
+                            return 2u8
+                        }
+                    }
+                    if parsed == 0 {
+                        std.sys.Stdio.eprintln("Error: --max-files debe ser mayor que 0")
+                        return 2u8
+                    }
+                    max_files = parsed
+                    max_files_set = true
+                } else { snapshot = a.clone() }
                 pending = ""
-            } else if options && (a == "--hub" || a == "--targets" || a == "--cache" || a == "--diff" || a == "--save-snapshot") {
+            } else if options && i == 0 && a == "doctor" {
+                doctor = true
+            } else if options && (a == "--hub" || a == "--targets" || a == "--cache" || a == "--diff" ||
+                a == "--save-snapshot" || a == "--plan-id" || a == "--plan-file" || a == "--completions" || a == "--max-files") {
                 pending = a.clone()
             } else if options && a == "--sync" { sync = true }
             else if options && a == "--dedupe" { dedupe = true }
             else if options && a == "--apply" { apply = true }
-            else if options && a == "--fail-on-conflict" {
-                conflict = true
-            } else if options && a == "--fail-on-drift" {
-                drift = true
-            } else if options && a == "--fail-on-diff" {
-                changes = true
-            } else if options && a == "--" {
-                options = false
-            } else if options && a == "--tui" {
+            else if options && a == "--keep-backups" { keep_backups = true }
+            else if options && a == "--strict" { strict = true }
+            else if options && a == "--fail-on-conflict" { conflict = true }
+            else if options && a == "--fail-on-drift" { drift = true }
+            else if options && a == "--fail-on-diff" { changes = true }
+            else if options && a == "--" { options = false }
+            else if options && a == "--tui" {
                 interactive = true
                 details = true
-            } else if options && a == "--mcp" {
-                mcp = true
-            } else if options && a == "--json" {
-                as_json = true
-            } else if options && a == "--auto" {
-                automatic = true
-            } else if options && a == "--skills" {
-                details = true
-            } else if options && a == "--no-local" {
-                local = false
-            } else if options && (a == "-h" || a == "--help") {
+            } else if options && a == "--mcp" { mcp = true }
+            else if options && a == "--json" { as_json = true }
+            else if options && a == "--auto" { automatic = true }
+            else if options && a == "--skills" { details = true }
+            else if options && a == "--no-local" { local = false }
+            else if options && (a == "-h" || a == "--help") {
                 std.sys.Stdio.write_out("$usage\n")?
                 return 0u8
             } else if options && (a == "-V" || a == "--version") {
                 std.sys.Stdio.write_out("${APP_ENGINE} ${APP_VERSION}\n")?
                 return 0u8
             } else if options && a.starts_with("-") {
-                std.sys.Stdio.eprintln(usage)
+                std.sys.Stdio.eprintln("Error: opción desconocida '$a'\n\n$usage")
                 return 2u8
             } else {
                 roots.push(explicit_root(a))
             }
         }
-        if !pending.is_empty() || (changes && diff_path.is_empty()) {
-            std.sys.Stdio.eprintln(usage)
+        if !pending.is_empty() {
+            std.sys.Stdio.eprintln("Error: falta valor para $pending")
+            return 2u8
+        }
+        if !completions.is_empty() {
+            if shell_completions(completions) is .Some(script) {
+                std.sys.Stdio.write_out(script)?
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("Error: shell no soportada para --completions: '$completions' (usa bash, zsh o fish)")
+            return 2u8
+        }
+        if changes && diff_path.is_empty() {
+            std.sys.Stdio.eprintln("Error: --fail-on-diff requiere --diff FILE")
             return 2u8
         }
         if interactive && as_json {
-            std.sys.Stdio.eprintln("--tui y --json son incompatibles")
+            std.sys.Stdio.eprintln("Error: --tui y --json son incompatibles")
+            return 2u8
+        }
+        if doctor && (sync || dedupe || apply || interactive || mcp || !snapshot.is_empty() || !diff_path.is_empty() || !plan_id.is_empty() || !plan_file.is_empty() || keep_backups) {
+            std.sys.Stdio.eprintln("Error: 'doctor' es estrictamente de solo lectura y no se combina con --sync, --dedupe, --apply, --tui, --mcp ni --save-snapshot/--diff")
             return 2u8
         }
         if mcp {
-            if interactive || as_json || sync || dedupe || apply || details || automatic || !cache.is_empty() ||
+            if doctor || interactive || as_json || sync || dedupe || apply || details || automatic || !cache.is_empty() ||
                 !snapshot.is_empty() || !diff_path.is_empty() || !roots.is_empty() || !hub.is_empty() ||
-                !targets.is_empty() || conflict || drift || changes || !local {
-                std.sys.Stdio.eprintln("--mcp no se combina con otros modos o argumentos; usa las tools MCP")
+                !targets.is_empty() || conflict || drift || changes || !local || !plan_id.is_empty() ||
+                !plan_file.is_empty() || keep_backups || strict || max_files_set {
+                std.sys.Stdio.eprintln("Error: --mcp no se combina con otros modos o argumentos; usa las tools MCP")
                 return 2u8
             }
             let mcp_home: Option<str> = provide { std.sys.SystemEnv } { std.sys.Env.var("HOME") }
             return mcp_run(mcp_home)
         }
         if (sync && dedupe) || (interactive && (sync || dedupe)) || (apply && !sync && !dedupe) {
-            std.sys.Stdio.eprintln("Usa --apply con uno de --dedupe o --sync, sin --tui")
+            std.sys.Stdio.eprintln("Error: usa --apply con uno de --dedupe o --sync, sin --tui")
             return 2u8
+        }
+        if (!plan_id.is_empty() || !plan_file.is_empty()) && !sync && !dedupe {
+            std.sys.Stdio.eprintln("Error: --plan-id/--plan-file solo se usan con --dedupe o --sync")
+            return 2u8
+        }
+        if !plan_id.is_empty() && !plan_file.is_empty() {
+            std.sys.Stdio.eprintln("Error: usa --plan-id o --plan-file, no ambos a la vez")
+            return 2u8
+        }
+        if doctor {
+            let issues = Vec.new<ScanIssue>()
+            let home_present = !base.is_empty()
+            if automatic || roots.is_empty() {
+                let home: Option<str> = provide { std.sys.SystemEnv } { std.sys.Env.var("HOME") }
+                let cwd: Option<str> = .Some(".")
+                let found = discover_roots(home, cwd, local)
+                for root in found.0 { roots.push(root.clone()) }
+                issues = found.1
+            }
+            let doc = doctor_scan(roots, issues, cache, hub, targets, home_present, max_files)
+            let out = if as_json {
+                "${std.json.encode(doc)}\n"
+            } else {
+                try { format_doctor(doc)? } catch {
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("Error de codificación del informe doctor")
+                        return 1u8
+                    }
+                }
+            }
+            std.sys.Stdio.write_out(out)?
+            return doctor_exit(doc, strict, conflict, drift)
         }
         if sync || dedupe {
             let mode = if sync { "sync" } else { "dedupe" }
-            let plan = sync_plan(SyncOptions { home: base, hub: hub, targets: targets, sources: roots }, mode, apply)
+            let expected = plan_id.clone()
+            if !plan_file.is_empty() {
+                if load_plan_file(plan_file) is .Some(saved) {
+                    if saved.mode != mode {
+                        std.sys.Stdio.eprintln("Error: el plan en '$plan_file' es de modo '${saved.mode}', no '$mode'")
+                        return 2u8
+                    }
+                    expected = saved.plan_id.clone()
+                } else {
+                    std.sys.Stdio.eprintln("Error: no se pudo leer un plan dry-run v1 válido en '$plan_file'")
+                    return 2u8
+                }
+            }
+            let opts = SyncOptions {
+                home: base, hub: hub, targets: targets, sources: roots,
+                expected_plan_id: expected, keep_backups: keep_backups,
+                max_files: max_files,
+            }
+            let plan = sync_plan(opts, mode, apply)
             if as_json { std.sys.Stdio.write_out("${std.json.encode(plan)}\n")? }
             else {
                 let output = try { sync_text(plan)? } catch {
@@ -122,7 +250,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 }
                 std.sys.Stdio.write_out(output)?
             }
-            if plan.errors_count > 0 { return 1u8 }
+            if !plan.plan_valid || plan.errors_count > 0 { return 1u8 }
             return 0u8
         }
         let sources = roots.clone()
@@ -130,7 +258,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         if !diff_path.is_empty() {
             previous = baseline(diff_path)
             if previous is .None {
-                std.sys.Stdio.eprintln("No se pudo leer un snapshot válido para --diff")
+                std.sys.Stdio.eprintln("Error: no se pudo leer un snapshot v1 válido para --diff en '$diff_path'")
                 return 2u8
             }
         }
@@ -143,22 +271,27 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             issues = found.1
         }
         let full = details || !snapshot.is_empty() || !diff_path.is_empty()
-        let report = if cache.is_empty() { scan(roots, issues, full) }
-            else { scan_cached(roots, issues, full, cache) }
+        let report = if cache.is_empty() {
+            scan_cached_limit(roots, issues, full, "", max_files)
+        } else {
+            scan_cached_limit(roots, issues, full, cache, max_files)
+        }
         if previous is .Some(old) {
             report.diff = .Some(compare_skills(diff_path, old.skills, report.skills))
         }
         if !snapshot.is_empty() {
             let payload = std.bytes.of_str(std.json.encode(report))
             try { std.sys.Fs.write_atomic(snapshot, payload.view_of())? } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("Error al guardar el snapshot")
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("Error al guardar el snapshot '$snapshot' (${io_kind_label(kind)})")
                     return 2u8
                 }
             }
         }
         if interactive {
-            let preview = SyncOptions { home: base, hub: hub, targets: targets, sources: sources }
+            let preview = sync_options(base, hub, targets, sources)
+            preview.keep_backups = keep_backups
+            preview.max_files = max_files
             let code = tui_run(report, roots, issues, cache, preview)
             if code != 0 { return code }
             return ci_exit(report, conflict, drift, changes)

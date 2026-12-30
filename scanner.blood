@@ -6,6 +6,8 @@ const MAX_SKILL_BYTES: u64 = 1048576
 
 struct Scan {
     physical: bool,
+    read_only: bool,
+    max_files: u64,
     enabled: bool,
     previous: Map<str, CacheEntry>,
     next_cache: ScanCache,
@@ -55,11 +57,11 @@ fn load(file: str, canonical: bool, mut scan: Scan) -> Option<Source> needs { st
     let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
     let result: Option<Source> = .None
     try { result = read_source(fd, path, mut scan)? } catch {
-        std.sys.IoError { .. } => issue(mut scan, "io", path, "Cannot stat or read file")
+        std.sys.IoError { kind, .. } => scan.issues.push(io_kind_issue(kind, path, "Cannot stat or read file"))
         std.Malformed { .. } => issue(mut scan, "malformed", path, "Invalid UTF-8")
     }
     try { std.sys.Fs.close(move fd)? } catch {
-        std.sys.IoError { .. } => issue(mut scan, "io", path, "Cannot close file")
+        std.sys.IoError { kind, .. } => scan.issues.push(io_kind_issue(kind, path, "Cannot close file"))
     }
     return result
 }
@@ -88,8 +90,12 @@ fn process(dir: str, leaf: str, agent: str, canonical_file: bool, mut scan: Scan
     }
     let initial_issues = scan.issues.len()
     let source: Option<Source> = try { load(file, canonical_file, mut scan)? } catch {
-        std.sys.IoError { .. } => {
-            issue(mut scan, "io", file, "Cannot resolve or open file")
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound && is_symlink_entry(file) {
+                issue(mut scan, "broken_link", file, "Broken symbolic link")
+            } else {
+                scan.issues.push(io_kind_issue(kind, file, "Cannot resolve or open file"))
+            }
             return
         }
     }
@@ -103,7 +109,13 @@ fn process(dir: str, leaf: str, agent: str, canonical_file: bool, mut scan: Scan
                     if yaml is .Some(data) { apply_openai(data.text, mut meta) }
                 }
             } catch {
-                std.sys.IoError { .. } => issue(mut scan, "io", side, "Cannot read policy")
+                std.sys.IoError { kind, .. } => {
+                    if kind == std.sys.IoKind.NotFound && is_symlink_entry(side) {
+                        issue(mut scan, "broken_link", side, "Broken symbolic link")
+                    } else {
+                        scan.issues.push(io_kind_issue(kind, side, "Cannot read policy"))
+                    }
+                }
             }
         }
         if meta.name.is_empty() {
@@ -159,15 +171,15 @@ fn ignored_doc(name: str) -> bool {
 fn walk(dir: str, agent: str, depth: u64, mut visited: Set<str>, mut scan: Scan) needs { std.sys.Fs } {
     if !visited.insert(dir.clone()) { return }
     let entries = try { std.sys.Fs.list(dir)? } catch {
-        std.sys.IoError { .. } => {
-            issue(mut scan, "io", dir, "Cannot list directory")
+        std.sys.IoError { kind, .. } => {
+            scan.issues.push(io_kind_issue(kind, dir, "Cannot list directory"))
             return
         }
     }
     for entry in entries {
-        if scan.entries >= MAX_FILES {
-            issue(mut scan, "max_files", dir, "Entry limit reached")
-            scan.entries = MAX_FILES + 1
+        if scan.entries >= scan.max_files {
+            issue(mut scan, "max_files", dir, "Entry limit reached (${scan.max_files})")
+            scan.entries = scan.max_files + 1
             return
         }
         scan.entries += 1
@@ -178,28 +190,37 @@ fn walk(dir: str, agent: str, depth: u64, mut visited: Set<str>, mut scan: Scan)
         }
     }
     for entry in entries {
-        if scan.physical && (entry.kind != std.sys.FileKind.Dir || entry.name == ".system" || entry.name.ends_with(".chopux-bak")) { continue }
+        if entry.name.ends_with(".chopux-bak") { continue }
+        if scan.physical && (entry.kind != std.sys.FileKind.Dir || entry.name == ".system") { continue }
         if !scan.physical && ignored_dir(entry.name) { continue }
         let child = std.path.join(dir, entry.name)
         if entry.kind != std.sys.FileKind.Dir && entry.kind != std.sys.FileKind.Symlink {
             if standalone(entry.name) { process(dir, entry.name, agent, true, mut scan) }
             continue
         }
-        if scan.entries > MAX_FILES { return }
+        if scan.entries > scan.max_files { return }
         let canonical = if entry.kind == std.sys.FileKind.Dir {
             child.clone()
         } else {
             try { std.sys.Fs.resolve(child)? } catch {
-                std.sys.IoError { .. } => {
-                    issue(mut scan, "io", child, "Cannot resolve entry")
+                std.sys.IoError { kind, .. } => {
+                    if kind == std.sys.IoKind.NotFound {
+                        issue(mut scan, "broken_link", child, "Broken symbolic link")
+                    } else {
+                        scan.issues.push(io_kind_issue(kind, child, "Cannot resolve entry"))
+                    }
                     continue
                 }
             }
         }
         if visited.contains(canonical) { continue }
         let st = try { std.sys.Fs.stat(canonical)? } catch {
-            std.sys.IoError { .. } => {
-                issue(mut scan, "io", child, "Cannot stat entry")
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.NotFound && entry.kind == std.sys.FileKind.Symlink {
+                    issue(mut scan, "broken_link", child, "Broken symbolic link")
+                } else {
+                    scan.issues.push(io_kind_issue(kind, child, "Cannot stat entry"))
+                }
                 continue
             }
         }
@@ -220,15 +241,26 @@ fn scan(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool) -> Sc
 }
 
 fn scan_cached(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool, cache: str) -> ScanReport needs { std.sys.Fs } {
-    scan_inventory(roots, issues, details, cache, false)
+    scan_inventory_opts(roots, issues, details, cache, false, false, MAX_FILES)
 }
 
-priv fn scan_inventory(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool, cache: str, physical: bool) -> ScanReport needs { std.sys.Fs } {
+fn scan_cached_limit(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool, cache: str, max_files: u64) -> ScanReport needs { std.sys.Fs } {
+    scan_inventory_opts(roots, issues, details, cache, false, false, max_files)
+}
+
+fn scan_readonly(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool, cache: str, max_files: u64) -> ScanReport needs { std.sys.Fs } {
+    scan_inventory_opts(roots, issues, details, cache, false, true, max_files)
+}
+
+priv fn scan_inventory_opts(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool, cache: str, physical: bool, read_only: bool, max_files: u64) -> ScanReport needs { std.sys.Fs } {
     let agents = Vec.new<str>()
+    let limit = if max_files == 0 { MAX_FILES } else { max_files }
     let scan = Scan {
         physical: physical,
+        read_only: read_only,
+        max_files: limit,
         skills: [], issues: issues.clone(), entries: 0, enabled: !cache.is_empty(),
-        previous: Map.new<str, CacheEntry>(), next_cache: ScanCache { schema_version: 1, entries: [] },
+        previous: Map.new<str, CacheEntry>(), next_cache: ScanCache { schema_version: CACHE_SCHEMA_VERSION, entries: [] },
         hits: 0, misses: 0, dirty: false,
     }
     if scan.enabled { restore_cache(cache, mut scan) }
@@ -236,8 +268,12 @@ priv fn scan_inventory(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, detai
     for candidate in roots {
         let root = candidate.path
         let canonical = try { std.sys.Fs.resolve(root)? } catch {
-            std.sys.IoError { .. } => {
-                issue(mut scan, "io", root, "Cannot resolve root")
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.NotFound && is_symlink_entry(root) {
+                    issue(mut scan, "broken_link", root, "Broken symbolic link")
+                } else {
+                    scan.issues.push(io_kind_issue(kind, root, "Cannot resolve root"))
+                }
                 continue
             }
         }
@@ -245,8 +281,12 @@ priv fn scan_inventory(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, detai
         if seen.contains(canonical) { continue }
         // resolve can return a normalized path even when the leaf is missing.
         let st = try { std.sys.Fs.stat(canonical)? } catch {
-            std.sys.IoError { .. } => {
-                issue(mut scan, "io", root, "Cannot stat root")
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.NotFound && is_symlink_entry(root) {
+                    issue(mut scan, "broken_link", root, "Broken symbolic link")
+                } else {
+                    scan.issues.push(io_kind_issue(kind, root, "Cannot stat root"))
+                }
                 continue
             }
         }
@@ -258,13 +298,13 @@ priv fn scan_inventory(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, detai
         let visited = Set.new<str>()
         if !agents.contains(candidate.agent) { agents.push(candidate.agent.clone()) }
         walk(canonical, candidate.agent, 0, mut visited, mut scan)
-        if scan.entries > MAX_FILES { break }
+        if scan.entries > scan.max_files { break }
     }
     agents.sort()
-    if scan.enabled && (scan.dirty || scan.next_cache.entries.len() != scan.previous.len()) {
+    if scan.enabled && !scan.read_only && (scan.dirty || scan.next_cache.entries.len() != scan.previous.len()) {
         let payload = std.bytes.of_str(std.json.encode(scan.next_cache))
         try { std.sys.Fs.write_atomic(cache, payload.view_of())? } catch {
-            std.sys.IoError { .. } => issue(mut scan, "cache_write", cache, "Cannot write cache")
+            std.sys.IoError { kind, .. } => scan.issues.push(io_kind_issue(kind, cache, "Cannot write cache"))
         }
     }
     let report = build_report(seen.len(), scan.skills, scan.issues, agents, details)
