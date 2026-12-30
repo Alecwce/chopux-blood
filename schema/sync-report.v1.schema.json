@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Alecwce/chopux-blood/blob/main/schema/sync-report.v1.schema.json",
+  "title": "chopux-blood SyncReport v1",
+  "type": "object",
+  "required": ["schema_version", "engine", "mode", "dry_run", "hub", "targets", "planned_count", "applied_count", "skipped_count", "errors_count", "actions", "issues"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "engine": { "type": "string" },
+    "mode": { "type": "string", "enum": ["sync", "dedupe"] },
+    "dry_run": { "type": "boolean" },
+    "hub": { "type": "string" },
+    "targets": { "type": "array", "items": { "type": "string" } },
+    "planned_count": { "type": "integer", "minimum": 0 },
+    "applied_count": { "type": "integer", "minimum": 0 },
+    "skipped_count": { "type": "integer", "minimum": 0 },
+    "errors_count": { "type": "integer", "minimum": 0 },
+    "actions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "skill", "agent", "target", "source", "detail", "applied"],
+        "properties": {
+          "kind": { "type": "string" },
+          "skill": { "type": "string" },
+          "agent": { "type": "string" },
+          "target": { "type": "string" },
+          "source": { "type": "string" },
+          "detail": { "type": "string" },
+          "applied": { "type": "boolean" }
+        }
+      }
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "path", "detail"],
+        "properties": {
+          "kind": { "type": "string" },
+          "path": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      }
+    }
+  }
+}

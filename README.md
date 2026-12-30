@@ -2,24 +2,25 @@
 
 Auditor, sincronizador y TUI interactiva ultrarrápida de *skills*, reglas y subagentes de IA (`SKILL.md`, `.mdc`, `.md`, `agents/openai.yaml`) escrito desde cero en **Blood `0.0.25`**.
 
-- **11 módulos propios** (`2 334` líneas en Blood puro, cero dependencias externas de runtime: `ldd` depende únicamente de `libc.so.6`).
-- **725 KB** stripped ELF (`~270 KB` `.deb`) frente a **76 MB** de un cliente de escritorio Tauri/WebKit.
-- **38/38 pruebas** (`MemFs`, symlinks, YAML, SHA-256, caché, diff, TUI, dedupe/sync atómico) y **0 hallazgos en `blood lint`**.
+- **12 módulos propios** (`3 117` líneas en Blood puro, cero dependencias externas de runtime: `ldd` depende únicamente de `libc.so.6`).
+- **~1.1 MB** stripped ELF frente a **76 MB** de un cliente de escritorio Tauri/WebKit.
+- **50/50 pruebas** (`MemFs`, symlinks, YAML, SHA-256, caché, diff, TUI, dedupe/sync atómico, MCP) y **0 hallazgos en `blood lint`**.
 - **Paridad JSON 100 % verificada** contra una implementación equivalente en Rust `1.100.1` (`std` puro).
 
 Autor: **Alex II Lazo** (`@Alecwce`) · **Ryukami Labs** · Licencia **MIT**.
 
 ---
 
-## Características principales (`v0.5.0`)
+## Características principales (`v0.6.0`)
 
 - **Autodescubrimiento multiagente (`--auto`)**: 8 familias globales (`global`, `claude-code`, `cursor`, `codex`, `windsurf`, `amp`, `antigravity`, `opencode`) + raíces locales (`skills`, `.skills`). Conserva `.system/` de Codex y filtra ruido documental (`README.md`, `CHANGELOG.md`, `AGENTS.md`, etc.).
 - **Identidad física y symlinks**: canonicaliza rutas y usa `dev`/`inode` (`stat.file_id()`) para separar **instalaciones compartidas** (symlinks al mismo destino) de **conflictos reales**.
 - **Parser YAML real y `.mdc`**: BOM UTF-8, CRLF, cierre obligatorio (`---`/`...`), claves raíz + `policy:`, multilínea `|`/`>`, escapes, comentarios `#`, `globs`, `alwaysApply`, `agents/openai.yaml` e `invocation_mode` (`user-invoked` / `model-invoked` + `invocation_mismatch`).
 - **Detección de divergencias con SHA-256**: separa **`identical_copy`** (seguro de unificar con symlinks) de **`diverged`** (versiones desincronizadas, p. ej. rutas específicas por agente).
 - **Deduplicación y sincronización segura (`--dedupe`, `--sync`)**: *dry-run* por defecto (exige `--apply`), verifica **la carpeta completa** por SHA-256 antes de tocar nada, nunca toca skills `diverged`, hace reemplazo atómico con backup/rollback y es 100 % idempotente.
-- **TUI interactiva Andean Cyber-Loom (`--tui`)**: 5 pestañas (`Conflictos`, `Compartidas`, `Todas`, `Invocación`, `Issues`), búsqueda `/`, re-escaneo `r`, vista previa de sincronización `s`, paleta TrueColor carmesí/oro/laguna/púrpura y restauración garantizada de terminal.
-- **Caché incremental, snapshots, diff y gates CI**: `--cache FILE`, `--save-snapshot FILE`, `--diff FILE`, `--fail-on-conflict`, `--fail-on-drift`, `--fail-on-diff` (`0` limpio, `1` gate activado, `2` error CLI).
+- **TUI interactiva Andean Cyber-Loom 2.0 (`--tui`)**: 5 pestañas (`Conflictos`, `Compartidas`, `Todas`, `Invocación`, `Issues`), búsqueda `/`, panel lateral con el plan real de sincronización dry-run (`s`), diff textual de skills divergentes, filtro por agente (`a`), ordenación por nombre/agente/estado (`o`), ayuda `?`, ancho Unicode correcto, redibujo al redimensionar y paleta TrueColor carmesí/oro/laguna/púrpura con restauración garantizada de terminal.
+- **Caché incremental rápida, snapshots, diff y gates CI**: `--cache FILE` reutiliza metadatos por inodo/tamaño/mtime y evita `resolve()`/`readlink` redundantes; solo reescribe la caché si hay cambios. Incluye `--save-snapshot FILE`, `--diff FILE`, `--fail-on-conflict`, `--fail-on-drift`, `--fail-on-diff` (`0` limpio, `1` gate activado, `2` error CLI).
+- **Servidor MCP por stdio (`--mcp`)**: JSON-RPC 2.0 con tools `scan_skills`, `diff_snapshot`, `plan_sync` (dry-run) y `apply_sync` (exige `confirm=true`). Sin red ni dependencias; esquemas JSON v1 publicados en `schema/`.
 
 ---
 
@@ -33,10 +34,10 @@ curl -fsSL https://raw.githubusercontent.com/Alecwce/chopux-blood/main/packaging
 
 ### Opción 2 — Paquete `.deb` (Ubuntu / Debian / Linux Mint)
 
-Descarga `chopux-blood_0.5.0_amd64.deb` desde [Releases](https://github.com/Alecwce/chopux-blood/releases/latest) e instala:
+Descarga `chopux-blood_0.6.0_amd64.deb` desde [Releases](https://github.com/Alecwce/chopux-blood/releases/latest) e instala:
 
 ```bash
-sudo dpkg -i chopux-blood_0.5.0_amd64.deb
+sudo dpkg -i chopux-blood_0.6.0_amd64.deb
 ```
 
 Solo declara `Depends: libc6 (>= 2.27)`.
@@ -47,6 +48,9 @@ Solo declara `Depends: libc6 (>= 2.27)`.
 blood check && blood lint && blood test
 blood build chopux_blood.main --release --opt 3 --lto thin -o target/chopux-blood
 strip target/chopux-blood
+
+# Empaquetar .deb + .tar.gz + SHA256SUMS.txt en dist/
+./packaging/build-deb.sh
 ```
 
 ---
@@ -54,6 +58,10 @@ strip target/chopux-blood
 ## Uso rápido
 
 ```bash
+# Versión y ayuda
+chopux-blood --version
+chopux-blood --help
+
 # Autodescubrimiento de todos los agentes instalados
 chopux-blood --auto
 
@@ -71,13 +79,37 @@ chopux-blood --dedupe --apply
 chopux-blood --sync --targets global,antigravity,opencode,codex
 chopux-blood --sync --apply
 
+# Servidor MCP por stdio (para Claude Code, Codex, OpenCode, etc.)
+chopux-blood --mcp
+
 # Snapshot, diff y gate para CI
 chopux-blood --auto --save-snapshot baseline.json
 chopux-blood --auto --diff baseline.json --fail-on-diff
 chopux-blood --auto --fail-on-drift
 ```
 
-Atajos TUI: `↑`/`↓` o `j`/`k` mover · `1–5`/`Tab`/`Shift-Tab` pestaña · `/` filtrar · `s` preview de sync · `r` re-escanear · `q` o `Ctrl-C` salir.
+Atajos TUI: `↑`/`↓` o `j`/`k` mover · `PgUp`/`PgDn`/`g`/`G` página e inicio/fin · `1–5`/`Tab`/`Shift-Tab` pestaña · `/` filtrar por nombre o ruta · `s` plan de sync dry-run · `a` ciclar agente · `o` ciclar orden (nombre/agente/estado) · `r` re-escanear · `?` ayuda · `q` o `Ctrl-C` salir.
+
+### Servidor MCP (`--mcp`)
+
+`chopux-blood --mcp` habla JSON-RPC 2.0 por stdin/stdout (una línea por mensaje) sin abrir puertos ni sockets. Tools expuestas:
+
+- `scan_skills` (`roots`, `auto`, `local`, `include_skills`) → `ScanReport` (solo lectura).
+- `diff_snapshot` (`snapshot`, `roots`, `auto`, `local`) → `ScanReport` con `diff` (solo lectura).
+- `plan_sync` (`mode: sync|dedupe`, `hub`, `targets`, `roots`) → `SyncReport` en dry-run (solo lectura).
+- `apply_sync` (igual que `plan_sync` + `confirm: true`) → aplica el plan verificado por SHA-256.
+
+Ejemplo de configuración para un cliente MCP:
+
+```json
+{
+  "mcpServers": {
+    "chopux-blood": { "command": "/ruta/a/chopux-blood", "args": ["--mcp"] }
+  }
+}
+```
+
+Los esquemas JSON v1 de `ScanReport`, `DiffReport` y `SyncReport` están en `schema/`.
 
 ---
 
@@ -97,14 +129,14 @@ Medido sobre `-- ~/.gemini/skills ~/.agents/skills` (eliminando el clonado compl
 
 Corpus sintético mixto de **600 archivos / 4 raíces / 563 entradas** (skills anidadas, `.system/`, `agents/openai.yaml`, `.mdc`, YAML multilínea, symlinks compartidos, copias idénticas, divergencias e ignorados). **20 rondas alternadas**, paridad JSON 100 % verificada (`./bench/compare.sh`, CPU `x86-64-v3`, todos `stripped`):
 
-| Escáner | `v0.4.0` mediana (carga baja) | `v0.5.0` mediana / mín | Binario stripped |
+| Escáner | Mediana (ms) | p95 / mín (ms) | Binario stripped |
 | :--- | ---: | ---: | ---: |
-| **Blood `0.0.25` (cold)** | `26.309 ms` | `49.387 ms` / `30.102 ms` | `742 352 B` *(CLI + TUI + sync + cache + diff)* |
-| **Blood `0.0.25` (warm cache JSON)** | `37.214 ms` | `51.796 ms` / `27.819 ms` | `742 352 B` |
-| **Rust `1.100.1` (`overflow-checks=yes`)** | `21.052 ms` | `36.586 ms` / `23.584 ms` | `464 672 B` *(solo CLI)* |
-| **Rust `1.100.1` (default release)** | `19.769 ms` | `37.812 ms` / `19.760 ms` | `463 640 B` *(solo CLI)* |
+| **Blood `0.0.25` (cold)** | `55.927` | `86.067` / `36.274` | `1 100 816 B` *(CLI + TUI + sync + cache + diff + MCP)* |
+| **Blood `0.0.25` (warm cache JSON)** | **`28.909`** | `52.849` / `23.671` | `1 100 816 B` |
+| **Rust `1.100.1` (`overflow-checks=yes`)** | `57.497` | `68.143` / `41.234` | `464 672 B` *(solo CLI)* |
+| **Rust `1.100.1` (default release)** | `55.646` | `69.329` / `34.709` | `463 640 B` *(solo CLI)* |
 
-> **Nota honesta:** Blood `0.0.25` (pre-alfa) corre a **~1.3×** de Rust `1.100.1` en este workload real con SHA-256 + YAML + JSON. En corpus pequeños (600 archivos) con la *page cache* de Linux caliente, la caché JSON (`--cache`) **no acelera** el escaneo porque deserializar y reescribir todo el JSON cuesta más que releer los archivos desde RAM.
+> **Lectura honesta:** en este corpus la caché caliente reduce el costo mediano a **0.52×** respecto a la ejecución en frío y **0.52×** respecto al mejor Rust, con paridad JSON total verificada (medición bajo carga variable del entorno; el gate usa ratios para no depender de la carga absoluta). El benchmark incluye un **gate opcional** (`./bench/compare.sh --gate`) que falla con exit `1` si la ganancia de caché o la brecha frente a Rust se degradan; los límites se pueden ajustar con `BENCH_MAX_WARM_VS_COLD`, `BENCH_MAX_WARM_VS_RUST` y `BENCH_MAX_COLD_VS_RUST` (por defecto `0.85`, `1.25`, `1.25`). El resultado queda en `target/bench-report.md`.
 
 ---
 
@@ -112,19 +144,23 @@ Corpus sintético mixto de **600 archivos / 4 raíces / 563 entradas** (skills a
 
 ```text
 chopux-blood/
-├── package.blood      # Manifiesto v0.5.0 · caps: [.Fs, .Stdio, .Env, .Tty]
+├── package.blood      # Manifiesto v0.6.0 · caps: [.Fs, .Stdio, .Env, .Tty]
 ├── main.blood         # CLI, validación de flags y exit codes (0/1/2)
 ├── discovery.blood    # Catálogo de 8 familias globales + local
 ├── metadata.blood     # Parser YAML/.mdc, agents/openai.yaml e invocation_mode
 ├── scanner.blood      # Recorrido acotado, file_id(), SHA-256 y caché
 ├── report.blood       # Structs JSON v1, conflictos, divergencias y salida humana
-├── cache.blood        # Caché incremental JSON con recuperación ante corrupción
+├── cache.blood        # Caché incremental JSON rápida, sin resolve() redundante, con recuperación ante corrupción
 ├── diff.blood         # Snapshots versionados y comparación determinista
 ├── sync.blood         # --dedupe / --sync con verificación recursiva y rollback
 ├── tui.blood          # TUI interactiva Andean Cyber-Loom (std.sys.Tty)
-├── tests.blood        # 38 pruebas (MemFs, symlinks, SHA-256, TUI, dedupe/sync)
-├── bench/             # Benchmark justo Blood vs Rust std puro
-└── packaging/         # build-deb.sh (.deb + .tar.gz + SHA256SUMS) e install.sh
+├── mcp.blood          # Servidor MCP stdio (JSON-RPC 2.0, 4 tools)
+├── tests.blood        # 50 pruebas (MemFs, symlinks, SHA-256, TUI, dedupe/sync, MCP, caché)
+├── schema/            # JSON Schema v1 para ScanReport, DiffReport y SyncReport
+├── bench/             # Benchmark Blood vs Rust std puro + gate de rendimiento (--gate)
+├── packaging/         # build-deb.sh (.deb + .tar.gz + SHA256SUMS) e install.sh
+├── CHANGELOG.md       # Historial de versiones y cambios
+└── LICENSE            # MIT · Alex II Lazo / Ryukami Labs
 ```
 
 ---

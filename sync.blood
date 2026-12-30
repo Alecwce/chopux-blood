@@ -12,9 +12,11 @@ pub struct SyncReport {
     actions: Vec<SyncAction>, issues: Vec<ScanIssue>,
 }
 
+const MAX_TREE_FILE_BYTES: u64 = 67108864
+
 fn digest_fd(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let st = std.sys.Fs.stat_fd(fd)?
-    if st.kind != std.sys.FileKind.File { return "" }
+    if st.kind != std.sys.FileKind.File || st.len > MAX_TREE_FILE_BYTES { return "" }
     let buf = std.bytes.Bytes.new()
     while std.sys.Fs.read_some_max(fd, mut buf, 65536)? > 0 {
         if buf.len() > st.len { return "" }
@@ -24,7 +26,7 @@ fn digest_fd(fd: std.os.Fd) -> str needs { std.sys.Fs } fails { std.sys.IoError 
 }
 
 fn digest_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlock)?
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
     let hash = try { digest_fd(fd)? } catch {
         std.sys.IoError { .. } => "read_error"
     }
@@ -85,7 +87,11 @@ fn install_link(mut r: SyncReport, mut a: SyncAction) needs { std.sys.Fs } fails
     }
     a.applied = true
     r.applied_count += 1
-    if replace { std.sys.Fs.remove_tree(backup)? }
+    if replace {
+        try { std.sys.Fs.remove_tree(backup)? } catch {
+            std.sys.IoError { .. } => sync_error(mut r, backup, "Enlace aplicado, pero no se pudo borrar el respaldo")
+        }
+    }
 }
 
 priv fn action(mut r: SyncReport, item: SyncAction) needs { std.sys.Fs } {
@@ -177,8 +183,10 @@ priv fn sync_plan(options: SyncOptions, mode: str, apply: bool) -> SyncReport ne
     let agents = Vec.new<str>()
     let selected = targets.split(",")
     if !home.is_empty() {
-        for rel in [".agents/skills", ".gemini/skills", ".config/opencode/skills", ".codex/skills", ".claude/skills", ".cursor/skills", ".config/amp/skills"] {
-            let agent = detect_agent_from_path(rel)
+        for spec in home_root_specs() {
+            if !spec.propagate { continue }
+            let rel = spec.relative
+            let agent = spec.agent
             let found = Vec.new<DiscoveredRoot>()
             probe(home, rel, agent, mut found, mut issues)
             for root in found {
@@ -193,7 +201,7 @@ priv fn sync_plan(options: SyncOptions, mode: str, apply: bool) -> SyncReport ne
     let hub = if custom.is_empty() { std.path.join(home, ".agents/skills") } else { custom.clone() }
     if !custom.is_empty() { roots.push(explicit_root(custom)) }
     let inventory = scan_inventory(roots, issues, true, "", true)
-    let r = SyncReport { schema_version: 1u64, engine: "chopux-blood-0.5.0", mode: mode.clone(),
+    let r = SyncReport { schema_version: 1u64, engine: "${APP_ENGINE}-${APP_VERSION}", mode: mode.clone(),
         dry_run: !apply, hub: hub.clone(), targets: agents, planned_count: 0, applied_count: 0,
         skipped_count: 0, errors_count: inventory.issues.len(), actions: [], issues: inventory.issues.clone() }
     if roots.is_empty() && home.is_empty() { sync_error(mut r, "HOME", "Falta HOME") }

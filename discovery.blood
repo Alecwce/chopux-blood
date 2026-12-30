@@ -35,26 +35,44 @@ fn detect_agent_from_path(path: str) -> str {
 }
 
 
+struct RootSpec {
+    relative: str,
+    agent: str,
+    propagate: bool,
+}
+
+// Single source of truth for global agent roots. `propagate` roots receive
+// skills linked by --sync; read-only roots (rules, memories, agents, plugins)
+// are scanned but never used as symlink destinations.
+fn home_root_specs() -> Vec<RootSpec> {
+    let specs = Vec.new<RootSpec>()
+    specs.push(RootSpec { relative: ".agents/skills", agent: "global", propagate: true })
+    specs.push(RootSpec { relative: ".claude/skills", agent: "claude-code", propagate: true })
+    specs.push(RootSpec { relative: ".claude/agents", agent: "claude-code", propagate: false })
+    specs.push(RootSpec { relative: ".cursor/skills", agent: "cursor", propagate: true })
+    specs.push(RootSpec { relative: ".cursor/rules", agent: "cursor", propagate: false })
+    specs.push(RootSpec { relative: ".cursor/agents", agent: "cursor", propagate: false })
+    specs.push(RootSpec { relative: ".codex/skills", agent: "codex", propagate: true })
+    specs.push(RootSpec { relative: ".codex/agents", agent: "codex", propagate: false })
+    specs.push(RootSpec { relative: ".codeium/windsurf/memories", agent: "windsurf", propagate: false })
+    specs.push(RootSpec { relative: ".windsurf/skills", agent: "windsurf", propagate: true })
+    specs.push(RootSpec { relative: ".windsurf/rules", agent: "windsurf", propagate: false })
+    specs.push(RootSpec { relative: ".config/amp/skills", agent: "amp", propagate: true })
+    specs.push(RootSpec { relative: ".gemini/skills", agent: "antigravity", propagate: true })
+    specs.push(RootSpec { relative: ".gemini/antigravity-cli/skills", agent: "antigravity", propagate: true })
+    specs.push(RootSpec { relative: ".gemini/config/plugins", agent: "antigravity", propagate: false })
+    specs.push(RootSpec { relative: ".config/opencode/skills", agent: "opencode", propagate: true })
+    specs.push(RootSpec { relative: ".config/opencode/agents", agent: "opencode", propagate: false })
+    specs
+}
+
 fn discover_roots(home: Option<str>, cwd: Option<str>, include_local: bool) -> (Vec<DiscoveredRoot>, Vec<ScanIssue>) needs { std.sys.Fs } {
     let roots = Vec.new<DiscoveredRoot>()
     let issues = Vec.new<ScanIssue>()
     if home is .Some(base) {
-        probe(base, ".agents/skills", "global", mut roots, mut issues)
-        probe(base, ".claude/skills", "claude-code", mut roots, mut issues)
-        probe(base, ".claude/agents", "claude-code", mut roots, mut issues)
-        probe(base, ".cursor/skills", "cursor", mut roots, mut issues)
-        probe(base, ".cursor/rules", "cursor", mut roots, mut issues)
-        probe(base, ".cursor/agents", "cursor", mut roots, mut issues)
-        probe(base, ".codex/skills", "codex", mut roots, mut issues)
-        probe(base, ".codex/agents", "codex", mut roots, mut issues)
-        probe(base, ".codeium/windsurf/memories", "windsurf", mut roots, mut issues)
-        probe(base, ".windsurf/rules", "windsurf", mut roots, mut issues)
-        probe(base, ".config/amp/skills", "amp", mut roots, mut issues)
-        probe(base, ".gemini/skills", "antigravity", mut roots, mut issues)
-        probe(base, ".gemini/antigravity-cli/skills", "antigravity", mut roots, mut issues)
-        probe(base, ".gemini/config/plugins", "antigravity", mut roots, mut issues)
-        probe(base, ".config/opencode/skills", "opencode", mut roots, mut issues)
-        probe(base, ".config/opencode/agents", "opencode", mut roots, mut issues)
+        for spec in home_root_specs() {
+            probe(base, spec.relative, spec.agent, mut roots, mut issues)
+        }
     }
     if include_local {
         if cwd is .Some(base) {

@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Alecwce/chopux-blood/blob/main/schema/scan-report.v1.schema.json",
+  "title": "chopux-blood ScanReport v1",
+  "type": "object",
+  "required": [
+    "schema_version", "engine", "cache_hits", "cache_misses",
+    "diverged_count", "identical_copies_count", "content_duplicates_count",
+    "content_duplicates", "discovered_agents", "user_invoked_count",
+    "model_invoked_count", "invocation_mismatches_count", "skills",
+    "roots_scanned", "skills_found", "unique_names", "conflicts_count",
+    "conflicts", "shared_count", "shared", "issues_count", "issues"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "engine": { "type": "string" },
+    "diff": { "oneOf": [{ "type": "null" }, { "$ref": "diff-report.v1.schema.json" }] },
+    "cache_hits": { "type": "integer", "minimum": 0 },
+    "cache_misses": { "type": "integer", "minimum": 0 },
+    "diverged_count": { "type": "integer", "minimum": 0 },
+    "identical_copies_count": { "type": "integer", "minimum": 0 },
+    "content_duplicates_count": { "type": "integer", "minimum": 0 },
+    "content_duplicates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["content_sha256", "names", "agents", "paths"],
+        "properties": {
+          "content_sha256": { "type": "string" },
+          "names": { "type": "array", "items": { "type": "string" } },
+          "agents": { "type": "array", "items": { "type": "string" } },
+          "paths": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "discovered_agents": { "type": "array", "items": { "type": "string" } },
+    "user_invoked_count": { "type": "integer", "minimum": 0 },
+    "model_invoked_count": { "type": "integer", "minimum": 0 },
+    "invocation_mismatches_count": { "type": "integer", "minimum": 0 },
+    "skills": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "description", "agent", "path", "format", "invocation_mode", "invocation_source", "globs", "always_apply", "content_sha256", "physical_id"],
+        "properties": {
+          "name": { "type": "string" },
+          "description": { "type": "string" },
+          "agent": { "type": "string" },
+          "path": { "type": "string" },
+          "format": { "type": "string" },
+          "invocation_mode": { "type": "string" },
+          "invocation_source": { "type": "string" },
+          "globs": { "type": "string" },
+          "always_apply": { "type": "string" },
+          "content_sha256": { "type": "string" },
+          "physical_id": { "type": "string" }
+        }
+      }
+    },
+    "roots_scanned": { "type": "integer", "minimum": 0 },
+    "skills_found": { "type": "integer", "minimum": 0 },
+    "unique_names": { "type": "integer", "minimum": 0 },
+    "conflicts_count": { "type": "integer", "minimum": 0 },
+    "conflicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["status", "drift", "unique_hashes", "hashes", "name", "invocation_mismatch", "invocation_modes", "copies", "extra", "severity", "agents", "paths"],
+        "properties": {
+          "status": { "type": "string", "enum": ["identical_copy", "diverged"] },
+          "drift": { "type": "boolean" },
+          "unique_hashes": { "type": "integer", "minimum": 0 },
+          "hashes": { "type": "array", "items": { "type": "string" } },
+          "name": { "type": "string" },
+          "invocation_mismatch": { "type": "boolean" },
+          "invocation_modes": { "type": "array", "items": { "type": "string" } },
+          "copies": { "type": "integer", "minimum": 0 },
+          "extra": { "type": "integer", "minimum": 0 },
+          "severity": { "type": "string", "enum": ["ok", "revisar", "critico"] },
+          "agents": { "type": "array", "items": { "type": "string" } },
+          "paths": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "shared_count": { "type": "integer", "minimum": 0 },
+    "shared": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "agents", "paths"],
+        "properties": {
+          "name": { "type": "string" },
+          "agents": { "type": "array", "items": { "type": "string" } },
+          "paths": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "issues_count": { "type": "integer", "minimum": 0 },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "path", "detail"],
+        "properties": {
+          "kind": { "type": "string" },
+          "path": { "type": "string" },
+          "detail": { "type": "string" }
+        }
+      }
+    }
+  }
+}

@@ -10,8 +10,8 @@ priv fn ci_exit(report: ScanReport, conflict: bool, drift: bool, changes: bool) 
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Tty.Live } {
-        let usage = "Uso: chopux-blood [--auto] [--dedupe|--sync] [--apply] [--hub DIR] [--targets LIST] [--json|--tui] [--skills] [--no-local] [--cache FILE] [--save-snapshot FILE] [--diff FILE] [--fail-on-conflict] [--fail-on-drift] [--fail-on-diff] [-h|--help] [--] [RAÍZ...]\n--dedupe enlaza copias idénticas. --sync también propaga skills. Simulación salvo --apply.\n--hub DIR prioriza originales (por defecto ~/.agents/skills). --targets global,codex,... filtra destinos. TUI s previsualiza."
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Tty.Live, std.sys.Poll.Live } {
+        let usage = "Uso: chopux-blood [--auto] [--dedupe|--sync] [--apply] [--hub DIR] [--targets LIST] [--json|--tui|--mcp] [--skills] [--no-local] [--cache FILE] [--save-snapshot FILE] [--diff FILE] [--fail-on-conflict] [--fail-on-drift] [--fail-on-diff] [-h|--help] [-V|--version] [--] [RAÍZ...]\n--dedupe enlaza copias idénticas. --sync también propaga skills. Simulación salvo --apply.\n--hub DIR prioriza originales (por defecto ~/.agents/skills). --targets global,codex,... filtra destinos. TUI s previsualiza.\n--mcp inicia un servidor MCP por stdio (JSON-RPC 2.0) con tools de solo lectura y apply_sync confirmable."
         let dedupe = false
         let sync = false
         let apply = false
@@ -28,6 +28,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let drift = false
         let changes = false
         let interactive = false
+        let mcp = false
         let as_json = false
         let automatic = false
         let details = false
@@ -63,6 +64,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             } else if options && a == "--tui" {
                 interactive = true
                 details = true
+            } else if options && a == "--mcp" {
+                mcp = true
             } else if options && a == "--json" {
                 as_json = true
             } else if options && a == "--auto" {
@@ -73,6 +76,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 local = false
             } else if options && (a == "-h" || a == "--help") {
                 std.sys.Stdio.write_out("$usage\n")?
+                return 0u8
+            } else if options && (a == "-V" || a == "--version") {
+                std.sys.Stdio.write_out("${APP_ENGINE} ${APP_VERSION}\n")?
                 return 0u8
             } else if options && a.starts_with("-") {
                 std.sys.Stdio.eprintln(usage)
@@ -88,6 +94,16 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         if interactive && as_json {
             std.sys.Stdio.eprintln("--tui y --json son incompatibles")
             return 2u8
+        }
+        if mcp {
+            if interactive || as_json || sync || dedupe || apply || details || automatic || !cache.is_empty() ||
+                !snapshot.is_empty() || !diff_path.is_empty() || !roots.is_empty() || !hub.is_empty() ||
+                !targets.is_empty() || conflict || drift || changes || !local {
+                std.sys.Stdio.eprintln("--mcp no se combina con otros modos o argumentos; usa las tools MCP")
+                return 2u8
+            }
+            let mcp_home: Option<str> = provide { std.sys.SystemEnv } { std.sys.Env.var("HOME") }
+            return mcp_run(mcp_home)
         }
         if (sync && dedupe) || (interactive && (sync || dedupe)) || (apply && !sync && !dedupe) {
             std.sys.Stdio.eprintln("Usa --apply con uno de --dedupe o --sync, sin --tui")
@@ -133,7 +149,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             report.diff = .Some(compare_skills(diff_path, old.skills, report.skills))
         }
         if !snapshot.is_empty() {
-            try { std.sys.write_text(snapshot, std.json.encode(report))? } catch {
+            let payload = std.bytes.of_str(std.json.encode(report))
+            try { std.sys.Fs.write_atomic(snapshot, payload.view_of())? } catch {
                 std.sys.IoError { .. } => {
                     std.sys.Stdio.eprintln("Error al guardar el snapshot")
                     return 2u8

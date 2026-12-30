@@ -3,7 +3,15 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_NAME="chopux-blood"
-PKG_VERSION="0.5.0"
+PKG_VERSION="$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' "${ROOT_DIR}/package.blood")"
+if [[ -z "${PKG_VERSION}" ]]; then
+  echo "Error: no se pudo leer la versión de package.blood" >&2
+  exit 1
+fi
+if ! grep -q "^const APP_VERSION: str = \"${PKG_VERSION}\"" "${ROOT_DIR}/report.blood"; then
+  echo "Error: APP_VERSION en report.blood no coincide con package.blood (${PKG_VERSION})" >&2
+  exit 1
+fi
 PKG_ARCH="amd64"
 MAINTAINER="Alex II Lazo <alexlazoas23@gmail.com>"
 BIN_SRC="${ROOT_DIR}/target/chopux-blood"
@@ -25,8 +33,14 @@ mkdir -p "${STAGE_TAR}"
 
 # Payload .deb
 install -m 0755 "${BIN_SRC}" "${STAGE_DEB}/usr/local/bin/${PKG_NAME}"
-if [[ -f "${ROOT_DIR}/README.md" ]]; then
-  install -m 0644 "${ROOT_DIR}/README.md" "${STAGE_DEB}/usr/share/doc/${PKG_NAME}/README.md"
+for doc in README.md CHANGELOG.md LICENSE; do
+  if [[ -f "${ROOT_DIR}/${doc}" ]]; then
+    install -m 0644 "${ROOT_DIR}/${doc}" "${STAGE_DEB}/usr/share/doc/${PKG_NAME}/${doc}"
+  fi
+done
+if [[ -d "${ROOT_DIR}/schema" ]]; then
+  mkdir -p "${STAGE_DEB}/usr/share/doc/${PKG_NAME}/schema"
+  install -m 0644 "${ROOT_DIR}"/schema/*.json "${STAGE_DEB}/usr/share/doc/${PKG_NAME}/schema/"
 fi
 
 INSTALLED_SIZE="$(du -sk "${STAGE_DEB}/usr" | awk '{print $1}')"
@@ -52,8 +66,14 @@ dpkg-deb --build --root-owner-group "${STAGE_DEB}" "${DEB_FILE}"
 # Payload .tar.gz portable (sin sudo)
 install -m 0755 "${BIN_SRC}" "${STAGE_TAR}/${PKG_NAME}"
 install -m 0755 "${ROOT_DIR}/packaging/install.sh" "${STAGE_TAR}/install.sh"
-if [[ -f "${ROOT_DIR}/README.md" ]]; then
-  install -m 0644 "${ROOT_DIR}/README.md" "${STAGE_TAR}/README.md"
+for doc in README.md CHANGELOG.md LICENSE; do
+  if [[ -f "${ROOT_DIR}/${doc}" ]]; then
+    install -m 0644 "${ROOT_DIR}/${doc}" "${STAGE_TAR}/${doc}"
+  fi
+done
+if [[ -d "${ROOT_DIR}/schema" ]]; then
+  mkdir -p "${STAGE_TAR}/schema"
+  install -m 0644 "${ROOT_DIR}"/schema/*.json "${STAGE_TAR}/schema/"
 fi
 
 tar -C "${DIST_DIR}" -czf "${TAR_FILE}" "$(basename "${STAGE_TAR}")"

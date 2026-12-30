@@ -317,6 +317,43 @@ test "P2 cache hit and file and policy invalidation" {
     }
 }
 
+test "P2 cache tracks deletions without extra misses" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.write_text("/a/x.md", "abc")?
+        std.sys.write_text("/a/y.md", "def")?
+        let first = cached_example()
+        assert first.cache_misses == 2
+        let second = cached_example()
+        assert second.cache_hits == 2
+        std.sys.Fs.remove("/a/y.md")?
+        let third = cached_example()
+        assert third.cache_hits == 1
+        assert third.cache_misses == 0
+        assert third.skills_found == 1
+        let fourth = cached_example()
+        assert fourth.cache_hits == 1
+        assert fourth.issues.is_empty()
+    }
+}
+
+test "P2 cache handles symlinked skill files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a")?
+        std.sys.Fs.make_dir_all("/target")?
+        std.sys.write_text("/target/SKILL.md", "---\nname: review\n---\n")?
+        std.sys.Fs.symlink("/target/SKILL.md", "/a/SKILL.md")?
+        let first = scan_cached([explicit_root("/a")], [], true, "/cache")
+        assert first.skills_found == 1
+        assert first.cache_misses == 1
+        assert first.skills[0].path == "/target/SKILL.md"
+        let second = scan_cached([explicit_root("/a")], [], true, "/cache")
+        assert second.cache_hits == 1
+        assert second.cache_misses == 0
+        assert second.skills[0].content_sha256 == first.skills[0].content_sha256
+    }
+}
+
 test "P2 corrupt cache rebuilt" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/a")?
@@ -400,43 +437,43 @@ test "TUI decode" {
 
 test "TUI navigation and empty tabs" {
     let st = tui_fixture()
-    tui_handle_key(mut st, .PageDown)
+    tui_handle_key(mut st, .PageDown, 10)
     assert st.selected == 1
-    tui_handle_key(mut st, .PageUp)
+    tui_handle_key(mut st, .PageUp, 10)
     assert st.selected == 0
     for n in 1..6 {
-        tui_handle_key(mut st, .TabNum(n))
+        tui_handle_key(mut st, .TabNum(n), 10)
         assert st.tab == n - 1
-        tui_handle_key(mut st, .End)
+        tui_handle_key(mut st, .End, 10)
         assert st.scroll <= st.selected
     }
     assert st.selected == 0
-    tui_handle_key(mut st, .NextTab)
+    tui_handle_key(mut st, .NextTab, 10)
     assert st.tab == 0
 }
 
 test "TUI filter" {
     let st = tui_fixture()
-    tui_handle_key(mut st, .Search)
-    tui_handle_key(mut st, .Char(66))
-    tui_handle_key(mut st, .Char(120))
-    assert tui_indices(st).is_empty()
-    tui_handle_key(mut st, .Backspace)
-    tui_handle_key(mut st, .Enter)
+    tui_handle_key(mut st, .Search, 10)
+    tui_handle_key(mut st, .Char(66), 10)
+    tui_handle_key(mut st, .Char(120), 10)
+    assert st.indices.is_empty()
+    tui_handle_key(mut st, .Backspace, 10)
+    tui_handle_key(mut st, .Enter, 10)
     assert !st.searching
-    assert tui_indices(st).len() == 1
-    assert tui_indices(st)[0] == 1
-    tui_handle_key(mut st, .Esc)
+    assert st.indices.len() == 1
+    assert st.indices[0] == 1
+    tui_handle_key(mut st, .Esc, 10)
     assert st.filter.is_empty()
 }
 
 test "TUI conflict recommendations" {
     let st = tui_fixture()
     let first = tui_render(st,120,24)?
-    assert first.contains("chopux-blood 0.5.0")
+    assert first.contains("${APP_ENGINE} ${APP_VERSION}")
     assert first.contains("DIVERGED")
     assert first.contains("Inspeccionar diff: versiones desincronizadas")
-    tui_handle_key(mut st, .Down)
+    tui_handle_key(mut st, .Down, 10)
     let second = tui_render(st,80,24)?
     assert second.contains("IDENTICAL COPY")
     assert second.contains("Unificar copias idénticas con symlinks")
@@ -445,12 +482,79 @@ test "TUI conflict recommendations" {
 test "TUI escapes names and paths" {
     let s = example("bad\x1b[31m","agent","/tmp/\x1b[32m")
     let st = tui_state(build_report(1,[s],[],[],true))
-    tui_handle_key(mut st, .TabNum(3))
+    tui_handle_key(mut st, .TabNum(3), 10)
     let frame = tui_render(st,120,24)?
     assert frame.contains("bad?[31m")
     assert frame.contains("/tmp/?[32m")
     assert !frame.contains("\x1b[31m")
     assert !frame.contains("\x1b[32m")
+}
+
+test "TUI decode new controls" {
+    assert decode_text("s") == TuiKey.Preview
+    assert decode_text("a") == TuiKey.AgentFilter
+    assert decode_text("o") == TuiKey.Sort
+    assert decode_text("?") == TuiKey.Help
+}
+
+test "TUI sort agent filter and help overlay" {
+    let st = tui_fixture()
+    tui_handle_key(mut st, .AgentFilter, 10)
+    assert st.agent_filter == "one"
+    assert st.indices.len() == 2
+    tui_handle_key(mut st, .AgentFilter, 10)
+    assert st.agent_filter == "two"
+    tui_handle_key(mut st, .AgentFilter, 10)
+    assert st.agent_filter == ""
+    tui_handle_key(mut st, .Sort, 10)
+    assert st.sort_mode == 1
+    let frame = tui_render(st, 100, 24)?
+    assert frame.contains("one")
+    tui_handle_key(mut st, .Help, 10)
+    assert st.help
+    let help = tui_render(st, 100, 24)?
+    assert help.contains("ayuda")
+    assert help.contains("plan de sync")
+    tui_handle_key(mut st, .Esc, 10)
+    assert !st.help
+}
+
+test "TUI preview shows actionable sync plan" {
+    provide { std.sys.MemFs } {
+        seed_skill("/h/.agents/skills", "same")?
+        seed_skill("/h/.codex/skills", "same")?
+        let plan = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "dedupe", false)
+        let st = tui_fixture()
+        st.show_preview = true
+        st.preview = .Some(plan)
+        let frame = tui_render(st, 120, 24)?
+        assert frame.contains("PLAN SYNC (dry-run)")
+        assert frame.contains("dedupe_symlink")
+        assert frame.contains("demo")
+    }
+}
+
+test "TUI unicode display width" {
+    assert tui_cut("漢字abc", 0, 4) == 6
+    assert tui_cut("e\u{0301}x", 0, 1) == 3
+    assert tui_cut("😀x", 0, 2) == 4
+}
+
+test "TUI textual diff for diverged skills" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/u/a/review")?
+        std.sys.Fs.make_dir_all("/u/b/review")?
+        std.sys.write_text("/u/a/review/SKILL.md", "---\nname: review\n---\nlinea vieja\n")?
+        std.sys.write_text("/u/b/review/SKILL.md", "---\nname: review\n---\nlinea nueva\n")?
+        let report = scan_roots(["/u/a", "/u/b"])
+        let st = tui_state(report)
+        tui_load_diff(mut st)
+        assert st.diff_text.contains("- linea vieja")
+        assert st.diff_text.contains("+ linea nueva")
+        let frame = tui_render(st, 120, 24)?
+        assert frame.contains("linea vieja")
+        assert frame.contains("DIVERGED")
+    }
 }
 
 fn seed_skill(root: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -539,6 +643,86 @@ test "dedupe preserves existing backup" {
         assert r.errors_count == 1
         assert r.applied_count == 0
         assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.codex/skills/demo"
+    }
+}
+
+test "sync propagates to windsurf skills and respects targets" {
+    provide { std.sys.MemFs } {
+        seed_skill("/h/.agents/skills", "same")?
+        std.sys.Fs.make_dir_all("/h/.windsurf/skills")?
+        std.sys.Fs.make_dir_all("/h/.gemini/skills")?
+        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "windsurf", sources: [] }, "sync", true)
+        assert r.applied_count == 1
+        assert r.errors_count == 0
+        assert std.sys.Fs.resolve("/h/.windsurf/skills/demo")? == "/h/.agents/skills/demo"
+        assert !optional_path("/h/.gemini/skills", "demo")
+    }
+}
+
+test "sync never propagates into read-only agent roots" {
+    provide { std.sys.MemFs } {
+        seed_skill("/h/.agents/skills", "same")?
+        std.sys.Fs.make_dir_all("/h/.windsurf/rules")?
+        std.sys.Fs.make_dir_all("/h/.codex/agents")?
+        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "sync", true)
+        assert r.applied_count == 0
+        assert !optional_path("/h/.windsurf/rules", "demo")
+        assert !optional_path("/h/.codex/agents", "demo")
+    }
+}
+
+test "MCP initialize list and notifications" {
+    provide { std.sys.MemFs } {
+        let init = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}", .None, .Some("."))
+        assert init.contains("\"id\":1")
+        assert init.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert init.contains("\"name\":\"chopux-blood\"")
+        assert init.contains("\"tools\"")
+        let list = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}", .None, .Some("."))
+        assert list.contains("\"scan_skills\"")
+        assert list.contains("\"diff_snapshot\"")
+        assert list.contains("\"plan_sync\"")
+        assert list.contains("\"apply_sync\"")
+        let note = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", .None, .Some("."))
+        assert note.is_empty()
+        let bad = mcp_handle_line("{not json", .None, .Some("."))
+        assert bad.contains("-32700")
+        let missing = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}", .None, .Some("."))
+        assert missing.contains("-32601")
+    }
+}
+
+test "MCP scan_skills and diff_snapshot are read-only" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/a/review")?
+        std.sys.Fs.make_dir_all("/b/review")?
+        std.sys.write_text("/a/review/SKILL.md", "---\nname: review\n---\nA\n")?
+        std.sys.write_text("/b/review/SKILL.md", "---\nname: review\n---\nB\n")?
+        let call = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"scan_skills\",\"arguments\":{\"roots\":[\"/a\",\"/b\"],\"include_skills\":false}}}", .None, .Some("."))
+        assert call.contains("\"isError\":false")
+        assert call.contains("\"conflicts_count\":1")
+        assert call.contains("\"schema_version\":1")
+        assert call.contains("chopux-blood-")
+        let snap_call = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"scan_skills\",\"arguments\":{\"roots\":[\"/a\",\"/b\"],\"include_skills\":true}}}", .None, .Some("."))
+        assert snap_call.contains("\"skills_found\":2")
+    }
+}
+
+test "MCP plan_sync is dry run and apply_sync requires confirm" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        let plan = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"plan_sync\",\"arguments\":{\"mode\":\"dedupe\"}}}", .Some("/h"), .Some("."))
+        assert plan.contains("\"dry_run\":true")
+        assert plan.contains("\"planned_count\":1")
+        assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.codex/skills/demo"
+        let denied = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\"}}}", .Some("/h"), .Some("."))
+        assert denied.contains("\"isError\":true")
+        assert denied.contains("confirm=true")
+        assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.codex/skills/demo"
+        let applied = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"confirm\":true}}}", .Some("/h"), .Some("."))
+        assert applied.contains("\"isError\":false")
+        assert applied.contains("\"applied_count\":1")
+        assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.agents/skills/demo"
     }
 }
 

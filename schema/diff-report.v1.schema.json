@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Alecwce/chopux-blood/blob/main/schema/diff-report.v1.schema.json",
+  "title": "chopux-blood DiffReport v1",
+  "type": "object",
+  "required": ["schema_version", "baseline_path", "added_count", "removed_count", "modified_count", "has_changes", "added", "removed", "modified"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "baseline_path": { "type": "string" },
+    "added_count": { "type": "integer", "minimum": 0 },
+    "removed_count": { "type": "integer", "minimum": 0 },
+    "modified_count": { "type": "integer", "minimum": 0 },
+    "has_changes": { "type": "boolean" },
+    "added": { "type": "array", "items": { "$ref": "#/$defs/change" } },
+    "removed": { "type": "array", "items": { "$ref": "#/$defs/change" } },
+    "modified": { "type": "array", "items": { "$ref": "#/$defs/change" } }
+  },
+  "$defs": {
+    "change": {
+      "type": "object",
+      "required": ["name", "agent", "path", "old_sha256", "new_sha256", "old_mode", "new_mode"],
+      "properties": {
+        "name": { "type": "string" },
+        "agent": { "type": "string" },
+        "path": { "type": "string" },
+        "old_sha256": { "type": "string" },
+        "new_sha256": { "type": "string" },
+        "old_mode": { "type": "string" },
+        "new_mode": { "type": "string" }
+      }
+    }
+  }
+}

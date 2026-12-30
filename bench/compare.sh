@@ -2,10 +2,26 @@
 set -euo pipefail
 export PATH="$HOME/.blood/bin:$PATH"
 cd "$(dirname "$0")/.."
+GATE=0
+for arg in "$@"; do
+    case "$arg" in
+        --gate) GATE=1 ;;
+        -h|--help)
+            echo "Uso: $0 [--gate]"
+            echo "  --gate  falla (exit 1) si la calidez de caché o la brecha vs Rust supera los umbrales"
+            exit 0
+            ;;
+        *)
+            echo "Argumento desconocido: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
 TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT
 mkdir -p target
 
+VERSION="$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' package.blood)"
 BLOOD_VERSION="$(blood --version)"
 RUST_VERSION="$(rustc --version)"
 printf '%s\n' "$BLOOD_VERSION" "$RUST_VERSION"
@@ -15,7 +31,9 @@ rustc "${flags[@]}" -C overflow-checks=yes bench/rust_scanner.rs -o target/chopu
 rustc "${flags[@]}" bench/rust_scanner.rs -o target/chopux-rust-fast
 strip target/chopux-{blood,rust-checked,rust-fast}
 
-python3 - "$TMPD" "$BLOOD_VERSION" "$RUST_VERSION" <<'PY'
+python3 - "$TMPD" "$VERSION" "$BLOOD_VERSION" "$RUST_VERSION" "$GATE" \
+    "${BENCH_MAX_WARM_VS_COLD:-0.85}" "${BENCH_MAX_WARM_VS_RUST:-1.25}" \
+    "${BENCH_MAX_COLD_VS_RUST:-1.25}" <<'PY'
 import difflib
 import json
 from pathlib import Path
@@ -119,7 +137,8 @@ def compare(reference, index, *extra):
 
 
 reference = read(0)
-if (reference["engine"] != "chopux-blood-0.5.0" or reference["roots_scanned"] != 4
+expected_engine = f"chopux-blood-{sys.argv[2]}"
+if (reference["engine"] != expected_engine or reference["roots_scanned"] != 4
         or reference["skills_found"] != 563 or reference["issues_count"] != 0
         or not all(reference[k] for k in ("shared_count", "diverged_count",
                      "identical_copies_count", "content_duplicates_count",
@@ -141,8 +160,8 @@ for round_no in range(20):
         samples[index].append((time.perf_counter_ns() - start) / 1e6)
 
 lines = [
-    "# chopux-blood v0.5.0 vs Rust std", "",
-    f"{sys.argv[2]} · {sys.argv[3]}", "",
+    f"# chopux-blood v{sys.argv[2]} vs Rust std", "",
+    f"{sys.argv[3]} · {sys.argv[4]}", "",
     "600 regular files · 4 roots · 563 skill entries · full JSON parity verified.", "",
     "20 alternating rounds, including process startup and JSON output. "
     "Cold disables the Blood cache. Warm uses a preloaded cache. "
@@ -154,7 +173,39 @@ for (label, cmd), values in zip(cases, samples):
     s = sorted(values)
     lines.append(f"| {label} | {statistics.median(s):.3f} | {s[18]:.3f} | "
                  f"{s[0]:.3f} | {s[-1]:.3f} | {Path(cmd[0]).stat().st_size} |")
+median_by_label = {label: statistics.median(values)
+                   for (label, _), values in zip(cases, samples)}
+cold = median_by_label["Blood (cold)"]
+warm = median_by_label["Blood (warm cache)"]
+rust_best = min(median_by_label["Rust (overflow-checks=yes)"],
+                median_by_label["Rust (default release)"])
+warm_vs_cold = warm / cold
+warm_vs_rust = warm / rust_best
+cold_vs_rust = cold / rust_best
+max_warm_cold = float(sys.argv[6])
+max_warm_rust = float(sys.argv[7])
+max_cold_rust = float(sys.argv[8])
+failures = []
+if warm_vs_cold > max_warm_cold:
+    failures.append(f"warm/cold {warm_vs_cold:.2f}x > {max_warm_cold:.2f}x")
+if warm_vs_rust > max_warm_rust:
+    failures.append(f"warm/Rust {warm_vs_rust:.2f}x > {max_warm_rust:.2f}x")
+if cold_vs_rust > max_cold_rust:
+    failures.append(f"cold/Rust {cold_vs_rust:.2f}x > {max_cold_rust:.2f}x")
+lines.extend([
+    "",
+    f"Ratios (mediana): warm/cold **{warm_vs_cold:.2f}x** (gate ≤ {max_warm_cold:.2f}) · "
+    f"warm/Rust-best **{warm_vs_rust:.2f}x** (gate ≤ {max_warm_rust:.2f}) · "
+    f"cold/Rust-best **{cold_vs_rust:.2f}x** (gate ≤ {max_cold_rust:.2f}).",
+])
+if sys.argv[5] == "1":
+    lines.append("Performance gate (`--gate`): **PASS**" if not failures
+                 else "Performance gate (`--gate`): **FAIL** — " + "; ".join(failures))
+else:
+    lines.append("Performance gate: no aplicado (usa `--gate` para bloquear regresiones).")
 report = "\n".join(lines) + "\n"
 Path("target/bench-report.md").write_text(report, encoding="utf-8")
 print(report)
+if failures and sys.argv[5] == "1":
+    raise SystemExit(1)
 PY

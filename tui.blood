@@ -3,18 +3,30 @@ namespace chopux_blood
 @derive(Copy, std.Eq)
 pub enum TuiKey {
     Up, Down, PageUp, PageDown, Home, End, NextTab, PrevTab, TabNum(u64),
-    Search, Enter, Esc, Backspace, Refresh, Quit, Char(u8), None
+    Search, Enter, Esc, Backspace, Refresh, Quit, Preview, Sort, AgentFilter, Help, Char(u8), None
 }
 
 pub struct TuiState {
     notice: str,
     report: ScanReport, tab: u64, selected: u64, scroll: u64,
     filter: str, searching: bool, quit: bool, rescan: bool,
+    indices: Vec<u64>, sort_mode: u64, agent_filter: str,
+    help: bool, show_preview: bool, preview: Option<SyncReport>,
+    preview_requested: bool, diff_key: str, diff_text: str,
+    last_cols: u16, last_rows: u16,
 }
 
 fn tui_state(report: ScanReport) -> TuiState {
-    TuiState { notice: "", report: report.clone(), tab: 0, selected: 0, scroll: 0,
-        filter: "", searching: false, quit: false, rescan: false }
+    let st = TuiState {
+        notice: "", report: report.clone(), tab: 0, selected: 0, scroll: 0,
+        filter: "", searching: false, quit: false, rescan: false,
+        indices: [], sort_mode: 0, agent_filter: "",
+        help: false, show_preview: false, preview: .None,
+        preview_requested: false, diff_key: "", diff_text: "",
+        last_cols: 0u16, last_rows: 0u16,
+    }
+    tui_recompute(mut st)
+    st
 }
 
 pub fn tui_decode_key(data: [u8]) -> TuiKey {
@@ -50,7 +62,11 @@ pub fn tui_decode_key(data: [u8]) -> TuiKey {
         114 => .Refresh
         113 => .Quit
         3 => .Quit
-        _ => .Char(b)
+        115 => .Preview
+        111 => .Sort
+        97 => .AgentFilter
+        63 => .Help
+        _ => .Char(b),
     }
 }
 
@@ -60,7 +76,7 @@ fn tui_count(r: ScanReport, tab: u64) -> u64 {
         1 => r.shared.len()
         2 => r.skills.len()
         3 => r.user_invoked_count
-        _ => r.issues.len()
+        _ => r.issues.len(),
     }
 }
 
@@ -69,34 +85,123 @@ fn tui_name(r: ScanReport, tab: u64, i: u64) -> str {
         0 => r.conflicts[i].name.clone()
         1 => r.shared[i].name.clone()
         4 => r.issues[i].path.clone()
-        _ => r.skills[i].name.clone()
+        _ => r.skills[i].name.clone(),
     }
 }
 
-fn tui_indices(st: TuiState) -> Vec<u64> {
-    let indices = Vec.new<u64>()
+fn tui_path(r: ScanReport, tab: u64, i: u64) -> str {
+    match tab {
+        0 => {
+            if !r.conflicts[i].paths.is_empty() { return r.conflicts[i].paths[0].clone() }
+            r.conflicts[i].name.clone()
+        }
+        1 => {
+            if !r.shared[i].paths.is_empty() { return r.shared[i].paths[0].clone() }
+            r.shared[i].name.clone()
+        }
+        2 => r.skills[i].path.clone(),
+        3 => r.skills[i].path.clone(),
+        _ => r.issues[i].path.clone(),
+    }
+}
+
+fn tui_agent_of(r: ScanReport, tab: u64, i: u64) -> str {
+    match tab {
+        0 => {
+            if !r.conflicts[i].agents.is_empty() { return r.conflicts[i].agents[0].clone() }
+            ""
+        }
+        1 => {
+            if !r.shared[i].agents.is_empty() { return r.shared[i].agents[0].clone() }
+            ""
+        }
+        2 => r.skills[i].agent.clone(),
+        3 => r.skills[i].agent.clone(),
+        _ => "",
+    }
+}
+
+fn tui_agent_match(r: ScanReport, tab: u64, i: u64, agent: str) -> bool {
+    if tab == 4 { return true }
+    if tab == 0 { return r.conflicts[i].agents.contains(agent) }
+    if tab == 1 { return r.shared[i].agents.contains(agent) }
+    r.skills[i].agent == agent
+}
+
+fn tui_status_key(r: ScanReport, tab: u64, i: u64) -> str {
+    if tab == 0 {
+        if r.conflicts[i].drift { return "0_drift" }
+        return "1_identical"
+    }
+    if tab == 1 { return "0_shared" }
+    if tab == 3 || tab == 2 {
+        if tab == 2 && r.skills[i].invocation_mode == "user-invoked" { return "0_user" }
+        return "1_model"
+    }
+    r.issues[i].kind.clone()
+}
+
+fn tui_agents(r: ScanReport) -> Vec<str> {
+    let out = Vec.new<str>()
+    for a in r.discovered_agents {
+        if !out.contains(a) { out.push(a.clone()) }
+    }
+    for s in r.skills {
+        if !out.contains(s.agent) { out.push(s.agent.clone()) }
+    }
+    for c in r.conflicts {
+        for a in c.agents {
+            if !out.contains(a) { out.push(a.clone()) }
+        }
+    }
+    out.sort()
+    out
+}
+
+fn tui_recompute(mut st: TuiState) {
+    let rows = Vec.new<(str, u64)>()
     let n = if st.tab == 3 { st.report.skills.len() } else { tui_count(st.report, st.tab) }
     let query = st.filter.lower()
     for i in 0..n {
         if st.tab == 3 && st.report.skills[i].invocation_mode != "user-invoked" { continue }
-        if query.is_empty() || tui_name(st.report, st.tab, i).lower().contains(query) { indices.push(i) }
+        if !st.agent_filter.is_empty() && !tui_agent_match(st.report, st.tab, i, st.agent_filter) { continue }
+        let name = tui_name(st.report, st.tab, i)
+        let path = tui_path(st.report, st.tab, i)
+        if !query.is_empty() && !name.lower().contains(query) && !path.lower().contains(query) { continue }
+        let key = if st.sort_mode == 1 {
+            "${tui_agent_of(st.report, st.tab, i)}|${name}"
+        } else if st.sort_mode == 2 {
+            "${tui_status_key(st.report, st.tab, i)}|${name}"
+        } else {
+            name
+        }
+        rows.push((key, i))
     }
-    indices
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let out = Vec.new<u64>()
+    for row in rows { out.push(row.1) }
+    st.indices = out
 }
 
 fn tui_clamp(mut st: TuiState, height: u64) {
-    let n = tui_indices(st).len()
+    let n = st.indices.len()
     if n == 0 { st.selected = 0 }
     else if st.selected >= n { st.selected = n - 1 }
     if st.scroll > st.selected { st.scroll = st.selected }
     if st.selected - st.scroll >= height { st.scroll = st.selected + 1 - height }
 }
 
-pub fn tui_handle_key(mut st: TuiState, key: TuiKey) {
-    tui_step(mut st, key, 10)
+fn tui_handle_key(mut st: TuiState, key: TuiKey, height: u64) {
+    tui_step(mut st, key, height)
 }
 
 fn tui_step(mut st: TuiState, key: TuiKey, height: u64) {
+    if st.help {
+        if key == TuiKey.Help || key == TuiKey.Esc || key == TuiKey.Quit { st.help = false }
+        tui_recompute(mut st)
+        tui_clamp(mut st, height)
+        return
+    }
     if st.searching {
         if key is .Char(b) {
             if b >= 32 && b < 127 {
@@ -123,13 +228,39 @@ fn tui_step(mut st: TuiState, key: TuiKey, height: u64) {
         else if key == TuiKey.PageUp { st.selected = if st.selected > height { st.selected - height } else { 0 } }
         else if key == TuiKey.PageDown { st.selected += height }
         else if key == TuiKey.Home { st.selected = 0 }
-        else if key == TuiKey.End { st.selected = tui_indices(st).len() }
+        else if key == TuiKey.End { st.selected = st.indices.len() }
         else if key == TuiKey.Search { st.searching = true }
-        else if key == TuiKey.Esc { st.filter = "" }
+        else if key == TuiKey.Esc {
+            if st.show_preview { st.show_preview = false }
+            else { st.filter = "" }
+        }
         else if key == TuiKey.Refresh { st.rescan = true }
+        else if key == TuiKey.Preview {
+            if st.show_preview { st.show_preview = false }
+            else { st.preview_requested = true }
+        }
+        else if key == TuiKey.Sort { st.sort_mode = (st.sort_mode + 1) % 3 }
+        else if key == TuiKey.AgentFilter {
+            let agents = tui_agents(st.report)
+            if agents.is_empty() {
+                st.agent_filter = ""
+            } else if st.agent_filter.is_empty() {
+                st.agent_filter = agents[0].clone()
+            } else {
+                let next = ""
+                for i in 0..agents.len() {
+                    if agents[i] == st.agent_filter {
+                        if i + 1 < agents.len() { next = agents[i + 1].clone() }
+                    }
+                }
+                st.agent_filter = next
+            }
+        }
+        else if key == TuiKey.Help { st.help = true }
         else if key == TuiKey.Quit { st.quit = true }
-        if old != st.tab { st.selected = 0 }
+        if old != st.tab { st.selected = 0; st.scroll = 0 }
     }
+    tui_recompute(mut st)
     tui_clamp(mut st, height)
 }
 
@@ -155,8 +286,9 @@ fn tui_details(st: TuiState, i: u64) -> Vec<str> fails { std.Malformed } {
         return lines
     }
     if st.tab == 0 {
-        if st.report.conflicts[i].drift { lines.push("Inspeccionar diff: versiones desincronizadas") }
-        else { lines.push("Unificar copias idénticas con symlinks") }
+        if st.report.conflicts[i].drift {
+            lines.push("Inspeccionar diff: versiones desincronizadas")
+        } else { lines.push("Unificar copias idénticas con symlinks") }
     }
     for j in 0..st.report.skills.len() {
         let s = st.report.skills[j]
@@ -166,16 +298,67 @@ fn tui_details(st: TuiState, i: u64) -> Vec<str> fails { std.Malformed } {
         lines.push("${sanitized(s.invocation_mode)?} (${sanitized(s.invocation_source)?})")
         lines.push("globs: ${sanitized(s.globs)?}  always_apply: ${sanitized(s.always_apply)?}")
     }
+    if st.tab == 0 && !st.diff_text.is_empty() {
+        for line in st.diff_text.split("\n") {
+            if !line.is_empty() { lines.push(line.clone()) }
+        }
+    }
     lines
+}
+
+fn tui_utf8_len(b: u8) -> u64 {
+    if b < 128u8 { 1u64 }
+    else if b < 224u8 { 2u64 }
+    else if b < 240u8 { 3u64 }
+    else { 4u64 }
+}
+
+fn tui_codepoint(s: str, pos: u64, seq: u64) -> u64 {
+    let b = s.byte(pos)
+    if seq == 1 { return b.to_u64() }
+    if seq == 2 && pos + 1 < s.len() {
+        return ((b.to_u64() & 31u64) << 6) | (s.byte(pos + 1).to_u64() & 63u64)
+    }
+    if seq == 3 && pos + 2 < s.len() {
+        return ((b.to_u64() & 15u64) << 12) |
+            ((s.byte(pos + 1).to_u64() & 63u64) << 6) |
+            (s.byte(pos + 2).to_u64() & 63u64)
+    }
+    if seq == 4 && pos + 3 < s.len() {
+        return ((b.to_u64() & 7u64) << 18) |
+            ((s.byte(pos + 1).to_u64() & 63u64) << 12) |
+            ((s.byte(pos + 2).to_u64() & 63u64) << 6) |
+            (s.byte(pos + 3).to_u64() & 63u64)
+    }
+    b.to_u64()
+}
+
+fn tui_cp_width(cp: u64) -> u64 {
+    if cp == 0 { return 0 }
+    if cp < 32 || (cp >= 127 && cp < 160) { return 0 }
+    if (cp >= 0x300 && cp <= 0x36F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+        (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x200B && cp <= 0x200F) ||
+        (cp >= 0x20D0 && cp <= 0x20FF) || (cp >= 0xFE00 && cp <= 0xFE0F) ||
+        (cp >= 0xFE20 && cp <= 0xFE2F) { return 0 }
+    if (cp >= 0x1100 && cp <= 0x115F) || (cp >= 0x2E80 && cp <= 0xA4CF) ||
+        (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+        (cp >= 0xFE10 && cp <= 0xFE19) || (cp >= 0xFE30 && cp <= 0xFE6F) ||
+        (cp >= 0xFF00 && cp <= 0xFF60) || (cp >= 0xFFE0 && cp <= 0xFFE6) ||
+        (cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x20000 && cp <= 0x3FFFD) { return 2 }
+    1
 }
 
 fn tui_cut(s: str, start: u64, width: u64) -> u64 {
     let n = 0u64
     let pos = start
-    while pos < s.len() && n < width {
-        pos += 1
-        while pos < s.len() && s.byte(pos) >= 128 && s.byte(pos) < 192 { pos += 1 }
-        n += 1
+    while pos < s.len() {
+        let seq = tui_utf8_len(s.byte(pos))
+        let step = if pos + seq <= s.len() { seq } else { 1u64 }
+        let w = tui_cp_width(tui_codepoint(s, pos, step))
+        if n + w > width { break }
+        if w > 0 && n >= width { break }
+        pos += step
+        n += w
     }
     pos
 }
@@ -186,69 +369,203 @@ fn tui_height(cols: u16, rows: u16) -> u64 {
     if cols >= 90 { space } else { space / 3 }
 }
 
+fn tui_help_render(cols: u16, rows: u16) -> str fails { std.Malformed } {
+    let out = "\x1b[0m\x1b[2J\x1b[H"
+    let w = cols.to_u64()
+    let help = [
+        "chopux-blood ${APP_VERSION} · ayuda",
+        "",
+        "j/k ↑/↓       mover selección",
+        "PgUp/PgDn     página    g/G inicio/fin",
+        "1-5/Tab       pestañas (Conflictos, Compartidas, Todas, Invocación, Issues)",
+        "/             buscar en nombre o ruta (Enter confirma, Esc limpia)",
+        "s             abrir/cerrar plan de sync dry-run",
+        "a             ciclar filtro por agente",
+        "o             ordenar: nombre -> agente -> estado",
+        "r             re-escanear    ? cerrar ayuda    q salir",
+    ]
+    let row = 1u64
+    let h = rows.to_u64()
+    for line in help {
+        if row > h { break }
+        let text = sanitized(line)?
+        out.push("\x1b[${row};1H${slice(text, 0, tui_cut(text, 0, w))}")
+        row += 1
+    }
+    out
+}
+
 pub fn tui_render(st: TuiState, cols: u16, rows: u16) -> str fails { std.Malformed } {
+    if st.help { return tui_help_render(cols, rows)? }
     let out = "\x1b[0m\x1b[2J\x1b[H"
     let w = cols.to_u64()
     let h = rows.to_u64()
-    if w < 24 || h < 6 { out.push("chopux-blood 0.5.0"); return out }
+    if w < 24 || h < 6 { out.push("${APP_ENGINE} ${APP_VERSION}"); return out }
     let r = st.report
-    let header = "chopux-blood 0.5.0   skills ${r.skills_found}   únicas ${r.unique_names}   divergentes ${r.diverged_count}"
-    out.push("\x1b[1m${slice(header, 0, tui_cut(header,0,w))}\x1b[0m\r\n")
+    let header = "${APP_ENGINE} ${APP_VERSION}   skills ${r.skills_found}   únicas ${r.unique_names}   divergentes ${r.diverged_count}"
+    out.push("\x1b[1m${slice(header, 0, tui_cut(header, 0, w))}\x1b[0m\r\n")
     let tabs: Vec<str> = ["Conflictos", "Compartidas", "Todas", "Invocación", "Issues"]
     for t in 0..5 {
         if t == st.tab { out.push("\x1b[7m") }
         let label = if w >= 80 { tabs[t].clone() } else { slice(tabs[t], 0, 1) }
-        out.push(" $label(${tui_count(r,t)})\x1b[0m")
+        out.push(" $label(${tui_count(r, t)})\x1b[0m")
     }
-    let ids = tui_indices(st)
     let height = tui_height(cols, rows)
     let wide = w >= 90
     let left = if wide { w / 3 } else { w }
     let x = if wide { left + 2 } else { 1u64 }
     let y = if wide { 3u64 } else { 3 + height }
-    if ids.is_empty() { out.push("\x1b[3;1HSin resultados") }
+    if st.indices.is_empty() { out.push("\x1b[3;1HSin resultados") }
     for line in 0..height {
         let pos = line + st.scroll
-        if pos >= ids.len() { break }
-        let idx = ids[pos]
+        if pos >= st.indices.len() { break }
+        let idx = st.indices[pos]
         let name = sanitized(tui_name(r, st.tab, idx))?
         out.push("\x1b[${line + 3};1H")
         if pos == st.selected { out.push("\x1b[7m> ") } else { out.push("  ") }
-        out.push("${slice(name, 0, tui_cut(name,0,left - 2))}\x1b[0m")
+        let room = if left > 2 { left - 2 } else { 1 }
+        out.push("${slice(name, 0, tui_cut(name, 0, room))}\x1b[0m")
     }
-    if st.selected < ids.len() {
-        let i = ids[st.selected]
-        out.push("\x1b[$y;${x}H${tui_status(st,i)}\x1b[0m")
+    if st.show_preview {
+        let row = 3u64
+        out.push("\x1b[${row};${x}H\x1b[1m${slice("PLAN SYNC (dry-run)", 0, tui_cut("PLAN SYNC (dry-run)", 0, w - x + 1))}\x1b[0m")
+        row += 1
+        if st.preview is .Some(plan) {
+            let summary = "${plan.mode} · previstas ${plan.planned_count} · aplicadas ${plan.applied_count} · omitidas ${plan.skipped_count} · errores ${plan.errors_count}"
+            let stext = sanitized(summary)?
+            out.push("\x1b[${row};${x}H${slice(stext, 0, tui_cut(stext, 0, w - x + 1))}")
+            row += 1
+            if plan.actions.is_empty() {
+                out.push("\x1b[${row};${x}HSin acciones pendientes")
+            }
+            for action in plan.actions {
+                if row >= h { break }
+                let line_raw = "${action.kind} ${action.skill} [${action.agent}] ${action.target}"
+                let line = sanitized(line_raw)?
+                out.push("\x1b[${row};${x}H${slice(line, 0, tui_cut(line, 0, w - x + 1))}")
+                row += 1
+            }
+        } else {
+            out.push("\x1b[${row};${x}HCalculando plan...")
+        }
+    } else if st.selected < st.indices.len() {
+        let i = st.indices[st.selected]
+        out.push("\x1b[$y;${x}H${tui_status(st, i)}\x1b[0m")
         let row = y + 1
-        for detail in tui_details(st,i)? {
+        for detail in tui_details(st, i)? {
             let start = 0u64
             while start < detail.len() && row < h {
-                let end = tui_cut(detail,start,w - x + 1)
-                out.push("\x1b[$row;${x}H${slice(detail,start,end)}")
+                let end = tui_cut(detail, start, w - x + 1)
+                out.push("\x1b[$row;${x}H${slice(detail, start, end)}")
                 row += 1
                 start = end
             }
         }
     }
     let filter = sanitized(st.filter)?
-    let footer = if st.searching { "Buscar: $filter" } else if !st.notice.is_empty() { st.notice.clone() } else { "/$filter  j/k mover  Tab/1-5 pestaña  s sync  r actualizar  q salir" }
-    out.push("\x1b[$h;1H\x1b[7m${slice(footer,0,tui_cut(footer,0,w))}\x1b[0m")
+    let sort_label = if st.sort_mode == 1 { "agente" } else if st.sort_mode == 2 { "estado" } else { "nombre" }
+    let agent_label = if st.agent_filter.is_empty() { "todos" } else { st.agent_filter }
+    let footer = if st.searching { "Buscar: $filter" } else if !st.notice.is_empty() { st.notice.clone() }
+        else { "/$filter  [$agent_label/$sort_label]  s sync  a agente  o orden  ? ayuda  q salir" }
+    out.push("\x1b[$h;1H\x1b[7m${slice(footer, 0, tui_cut(footer, 0, w))}\x1b[0m")
     out
 }
 
-fn tui_loop(fd: std.os.Fd, mut st: TuiState, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, cache: str, preview: SyncOptions) needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn tui_short_hash(s: str) -> str {
+    if s.len() > 12 { return slice(s, 0, 12) }
+    s.clone()
+}
+
+fn tui_compute_diff(st: TuiState) -> str needs { std.sys.Fs } {
+    if st.tab != 0 || st.selected >= st.indices.len() { return "" }
+    let i = st.indices[st.selected]
+    let conflict = st.report.conflicts[i]
+    if !conflict.drift || conflict.paths.len() < 2 { return "" }
+    let left = try { std.sys.Fs.read_text(conflict.paths[0])? } catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+    let right = try { std.sys.Fs.read_text(conflict.paths[1])? } catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+    let a = left.lines()
+    let b = right.lines()
+    let out = "${tui_short_hash(conflict.hashes[0])} -> ${tui_short_hash(conflict.hashes[conflict.hashes.len() - 1])}"
+    let count = 0u64
+    let limit = 16u64
+    let common = if a.len() < b.len() { a.len() } else { b.len() }
+    for j in 0..common {
+        if count >= limit { break }
+        if a[j] != b[j] {
+            let sa = sanitized(a[j]) ?? ""
+            let sb = sanitized(b[j]) ?? ""
+            out.push("\n- ${sa}\n+ ${sb}")
+            count += 2
+        }
+    }
+    if a.len() != b.len() && count < limit {
+        out.push("\n líneas: ${a.len()} vs ${b.len()}")
+    }
+    out
+}
+
+fn tui_load_diff(mut st: TuiState) needs { std.sys.Fs } {
+    let key = ""
+    if st.tab == 0 && st.selected < st.indices.len() {
+        let i = st.indices[st.selected]
+        if st.report.conflicts[i].drift { key = st.report.conflicts[i].name.clone() }
+    }
+    if key != st.diff_key {
+        st.diff_key = key
+        st.diff_text = ""
+        if !st.diff_key.is_empty() { st.diff_text = tui_compute_diff(st) }
+    }
+}
+
+fn tui_loop(fd: std.os.Fd, mut st: TuiState, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, cache: str, preview: SyncOptions) needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
     std.sys.Stdio.write_out("\x1b[?1049h\x1b[?25l")?
+    let poll = std.sys.Poll.open()?
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events = Vec.new<std.sys.PollEvent>()
     let utf8 = std.bytes.Bytes.new()
     let needed = 0u64
     while !st.quit {
         if st.rescan {
             st.report = scan_cached(roots, issues, true, cache)
             st.rescan = false
+            st.selected = 0
+            st.scroll = 0
+            st.diff_key = ""
+            tui_recompute(mut st)
         }
+        if st.preview_requested {
+            let plan = sync_plan(preview, "sync", false)
+            st.notice = "Plan sync: ${plan.planned_count} acciones · ${plan.errors_count} errores"
+            st.preview = .Some(plan)
+            st.show_preview = true
+            st.preview_requested = false
+        }
+        tui_load_diff(mut st)
         let size = std.sys.Tty.winsize(fd)?
-        let height = tui_height(size.cols,size.rows)
+        let height = tui_height(size.cols, size.rows)
         tui_clamp(mut st, height)
-        std.sys.Stdio.write_out(tui_render(st,size.cols,size.rows)?)?
+        st.last_cols = size.cols
+        st.last_rows = size.rows
+        std.sys.Stdio.write_out(tui_render(st, size.cols, size.rows)?)?
+        events.clear()
+        let ready = std.sys.Poll.wait(mut poll, mut events, .Some(250000000u64))?
+        if ready == 0 {
+            let resized = std.sys.Tty.winsize(fd)?
+            if resized.cols != st.last_cols || resized.rows != st.last_rows {
+                let new_height = tui_height(resized.cols, resized.rows)
+                tui_clamp(mut st, new_height)
+                st.last_cols = resized.cols
+                st.last_rows = resized.rows
+                std.sys.Stdio.write_out(tui_render(st, resized.cols, resized.rows)?)?
+            }
+            continue
+        }
         let buf = std.bytes.Bytes.new()
         let count = std.sys.Stdio.read_in_max(mut buf, 128)?
         if count == 0 { break }
@@ -270,6 +587,7 @@ fn tui_loop(fd: std.os.Fd, mut st: TuiState, roots: Vec<DiscoveredRoot>, issues:
                         st.filter.push(utf8.to_str()?)
                         st.selected = 0
                         st.scroll = 0
+                        tui_recompute(mut st)
                     }
                 }
                 continue
@@ -279,17 +597,14 @@ fn tui_loop(fd: std.os.Fd, mut st: TuiState, roots: Vec<DiscoveredRoot>, issues:
                 pos += 2
                 if pos < count && data[pos] == 126 { pos += 1 }
             }
-            if st.searching && b >= 32 && b < 127 { tui_handle_key(mut st, .Char(b)) }
-            else if b == 115 && !st.searching {
-                let plan = sync_plan(preview, "sync", false)
-                st.notice = "Sync preview: ${plan.planned_count} acciones · ${plan.errors_count} errores · chopux-blood --sync --apply"
-            }
-            else { st.notice = ""; tui_step(mut st, tui_decode_key(data[start..pos]), height) }
+            if st.searching && b >= 32 && b < 127 { tui_handle_key(mut st, .Char(b), height) }
+            else { st.notice = ""; tui_handle_key(mut st, tui_decode_key(data[start..pos]), height) }
         }
     }
+    std.sys.Poll.close(mut poll)?
 }
 
-fn tui_run(report: ScanReport, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, cache: str, preview: SyncOptions) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs } {
+fn tui_run(report: ScanReport, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, cache: str, preview: SyncOptions) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Poll } {
     if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
         std.sys.Stdio.eprintln("--tui requiere una terminal interactiva (TTY)")
         return 2u8
@@ -304,7 +619,7 @@ fn tui_run(report: ScanReport, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue
     code
 }
 
-fn tui_session(fd: std.os.Fd, mut st: TuiState, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, cache: str, preview: SyncOptions) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs } fails { std.sys.IoError } {
+fn tui_session(fd: std.os.Fd, mut st: TuiState, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, cache: str, preview: SyncOptions) -> u8 needs { std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
     let saved = std.sys.Tty.raw_mode(fd)?
     let code = 0u8
     try { tui_loop(fd, mut st, roots, issues, cache, preview)? } catch {
@@ -314,6 +629,6 @@ fn tui_session(fd: std.os.Fd, mut st: TuiState, roots: Vec<DiscoveredRoot>, issu
     try { std.sys.Stdio.write_out("\x1b[?25h\x1b[?1049l")? } catch {
         std.sys.IoError { .. } => code = 1u8
     }
-    std.sys.Tty.restore(fd,saved)?
+    std.sys.Tty.restore(fd, saved)?
     code
 }
