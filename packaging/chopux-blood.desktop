@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Chopux Blood
+GenericName=Skill Auditor
+GenericName[es]=Auditor de skills IA
+Comment=Audit, sync and explore AI agent skills in a fast Blood TUI
+Comment[es]=Audita, sincroniza y explora skills de agentes IA en una TUI ultrarrápida
+Exec=chopux-blood-launcher
+Icon=chopux-blood
+Terminal=false
+Categories=Development;
+Keywords=skills;ai;agents;blood;tui;audit;mcp;
+StartupNotify=false

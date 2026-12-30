@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${INSTALL_DIR:-${HOME}/.local/bin}"
 BIN_NAME="chopux-blood"
 REPO="Alecwce/chopux-blood"
+SRC_DIR="${SCRIPT_DIR}"
 
 mkdir -p "${INSTALL_DIR}"
 
@@ -47,8 +48,37 @@ else
     grep " ${ARCHIVE}$" SHA256SUMS.txt | sha256sum -c -
     tar -xzf "${ARCHIVE}"
   )
-  install -m 0755 "${TMPD}/${BIN_NAME}-${VER_NUM}-linux-x86_64/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
+  SRC_DIR="${TMPD}/${BIN_NAME}-${VER_NUM}-linux-x86_64"
+  install -m 0755 "${SRC_DIR}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
 fi
+
+install_launcher() {
+  if [[ "${CHOPUX_BLOOD_NO_DESKTOP:-0}" == "1" ]]; then
+    return 0
+  fi
+  if [[ ! -f "${SRC_DIR}/chopux-blood.desktop" || ! -f "${SRC_DIR}/chopux-blood-launcher" ]]; then
+    echo "Aviso: este paquete no incluye el lanzador .desktop; se omite." >&2
+    return 0
+  fi
+  DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+  DESKTOP_DIR="${DATA_HOME}/applications"
+  ICON_DIR="${DATA_HOME}/icons/hicolor/scalable/apps"
+  mkdir -p "${DESKTOP_DIR}" "${ICON_DIR}"
+  install -m 0755 "${SRC_DIR}/chopux-blood-launcher" "${INSTALL_DIR}/chopux-blood-launcher"
+  if [[ -f "${SRC_DIR}/chopux-blood.svg" ]]; then
+    install -m 0644 "${SRC_DIR}/chopux-blood.svg" "${ICON_DIR}/chopux-blood.svg"
+  fi
+  TMP_DESKTOP="$(mktemp)"
+  sed "s|^Exec=.*|Exec=\"${INSTALL_DIR}/chopux-blood-launcher\"|" "${SRC_DIR}/chopux-blood.desktop" > "${TMP_DESKTOP}"
+  install -m 0644 "${TMP_DESKTOP}" "${DESKTOP_DIR}/chopux-blood.desktop"
+  rm -f "${TMP_DESKTOP}"
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "${DESKTOP_DIR}" >/dev/null 2>&1 || true
+  fi
+  echo "Lanzador instalado: ${DESKTOP_DIR}/chopux-blood.desktop"
+}
+
+install_launcher
 
 echo "Instalado en: ${INSTALL_DIR}/${BIN_NAME}"
 case ":${PATH}:" in
@@ -60,3 +90,4 @@ case ":${PATH}:" in
     echo "  export PATH=\"${INSTALL_DIR}:\$PATH\""
     ;;
 esac
+echo "Abre la TUI desde el menú de aplicaciones («Chopux Blood») o ejecuta: chopux-blood-launcher"

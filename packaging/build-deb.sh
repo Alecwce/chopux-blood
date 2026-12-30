@@ -29,10 +29,17 @@ fi
 
 rm -rf "${STAGE_DEB}" "${STAGE_TAR}" "${DEB_FILE}" "${TAR_FILE}" "${SHA_FILE}"
 mkdir -p "${STAGE_DEB}/DEBIAN" "${STAGE_DEB}/usr/local/bin" "${STAGE_DEB}/usr/share/doc/${PKG_NAME}"
+mkdir -p "${STAGE_DEB}/usr/share/applications" "${STAGE_DEB}/usr/share/icons/hicolor/scalable/apps"
 mkdir -p "${STAGE_TAR}"
 
 # Payload .deb
 install -m 0755 "${BIN_SRC}" "${STAGE_DEB}/usr/local/bin/${PKG_NAME}"
+install -m 0755 "${ROOT_DIR}/packaging/chopux-blood-launcher" "${STAGE_DEB}/usr/local/bin/chopux-blood-launcher"
+sed 's|^Exec=.*|Exec="/usr/local/bin/chopux-blood-launcher"|' \
+  "${ROOT_DIR}/packaging/chopux-blood.desktop" > "${STAGE_DEB}/usr/share/applications/${PKG_NAME}.desktop"
+chmod 0644 "${STAGE_DEB}/usr/share/applications/${PKG_NAME}.desktop"
+install -m 0644 "${ROOT_DIR}/packaging/chopux-blood.svg" \
+  "${STAGE_DEB}/usr/share/icons/hicolor/scalable/apps/${PKG_NAME}.svg"
 for doc in README.md CHANGELOG.md LICENSE; do
   if [[ -f "${ROOT_DIR}/${doc}" ]]; then
     install -m 0644 "${ROOT_DIR}/${doc}" "${STAGE_DEB}/usr/share/doc/${PKG_NAME}/${doc}"
@@ -55,10 +62,11 @@ Installed-Size: ${INSTALLED_SIZE}
 Depends: libc6 (>= 2.27)
 Maintainer: ${MAINTAINER}
 Homepage: https://github.com/Alecwce/chopux-blood
-Description: Auditor CLI ultrarrápido de skills para agentes IA (Blood 0.0.25)
+Description: Auditor CLI y TUI ultrarrápido de skills para agentes IA (Blood 0.0.25)
  Binario nativo Linux x86_64 compilado con Blood 0.0.25 sin runtime GTK ni
  WebKit. Escanea carpetas de skills de agentes IA y detecta duplicados y
- conflictos en milisegundos dependiendo únicamente de libc6.
+ conflictos en milisegundos dependiendo únicamente de libc6. Incluye TUI
+ Andean Cyber-Loom y lanzador de escritorio .desktop.
 EOF
 
 dpkg-deb --build --root-owner-group "${STAGE_DEB}" "${DEB_FILE}"
@@ -66,6 +74,9 @@ dpkg-deb --build --root-owner-group "${STAGE_DEB}" "${DEB_FILE}"
 # Payload .tar.gz portable (sin sudo)
 install -m 0755 "${BIN_SRC}" "${STAGE_TAR}/${PKG_NAME}"
 install -m 0755 "${ROOT_DIR}/packaging/install.sh" "${STAGE_TAR}/install.sh"
+install -m 0755 "${ROOT_DIR}/packaging/chopux-blood-launcher" "${STAGE_TAR}/chopux-blood-launcher"
+install -m 0644 "${ROOT_DIR}/packaging/chopux-blood.desktop" "${STAGE_TAR}/chopux-blood.desktop"
+install -m 0644 "${ROOT_DIR}/packaging/chopux-blood.svg" "${STAGE_TAR}/chopux-blood.svg"
 for doc in README.md CHANGELOG.md LICENSE; do
   if [[ -f "${ROOT_DIR}/${doc}" ]]; then
     install -m 0644 "${ROOT_DIR}/${doc}" "${STAGE_TAR}/${doc}"

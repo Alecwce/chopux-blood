@@ -2,6 +2,18 @@
 
 Todos los cambios relevantes de `chopux-blood`. El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa versionado semántico.
 
+## [0.7.0] - 2026-12-29
+
+### Añadido
+- **Portada animada de la TUI (Andean Cyber-Loom 3.0)**: emblema geométrico con paleta carmesí/oro/laguna/púrpura, métricas del escaneo, barra de progreso «tejiendo skills…», cierre con cualquier tecla y reapertura con `c`; incluye variante compacta para terminales pequeñas.
+- **Header, pestañas tipo chip, panel de detalles y footer rediseñados** en la TUI, con divisor vertical, fila activa carmesí y ayuda contextual enmarcada.
+- **Lanzador de escritorio `.desktop` + icono SVG + wrapper `chopux-blood-launcher`**: abre la TUI (`chopux-blood --tui --auto`) en el emulador de terminal disponible (GNOME Terminal, Konsole, Kitty, Alacritty, Foot, Xfce Terminal, WezTerm, XTerm, etc.).
+- `packaging/install.sh` instala el lanzador en `~/.local/share/applications` (se puede omitir con `CHOPUX_BLOOD_NO_DESKTOP=1`); `.tar.gz` y `.deb` incluyen `.desktop`, icono y wrapper.
+
+### Cambiado
+- Documentación, pruebas (52/52) y versión actualizadas a `0.7.0`.
+- Nuevas notas en `docs/`: prompt/ideas para Google Stitch (`docs/stitch-prompt.md`) e investigación de UI de escritorio con Blood y alternativas a Tauri (`docs/desktop-ui-research.md`).
+
 ## [0.6.0] - 2026-12-29
 
 ### Añadido

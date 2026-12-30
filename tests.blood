@@ -495,6 +495,39 @@ test "TUI decode new controls" {
     assert decode_text("a") == TuiKey.AgentFilter
     assert decode_text("o") == TuiKey.Sort
     assert decode_text("?") == TuiKey.Help
+    assert decode_text("c") == TuiKey.Cover
+}
+
+test "TUI cover branding and stats" {
+    let st = tui_fixture()
+    st.cover = true
+    let wide = tui_render(st, 120, 30)?
+    assert wide.contains("CHOPUX")
+    assert wide.contains("BLOOD")
+    assert wide.contains("Andean Cyber-Loom TUI")
+    assert wide.contains("skills 4")
+    assert wide.contains("únicas 2")
+    assert wide.contains("conflictos 2")
+    assert wide.contains("tejiendo skills")
+    assert wide.contains("pulsa cualquier tecla para entrar")
+    let narrow = tui_render(st, 50, 14)?
+    assert narrow.contains("${APP_ENGINE} ${APP_VERSION}")
+    assert narrow.contains("Andean Cyber-Loom")
+    assert narrow.contains("tejiendo skills")
+}
+
+test "TUI cover dismisses and reopens" {
+    let st = tui_fixture()
+    st.cover = true
+    tui_handle_key(mut st, .Char(120), 10)
+    assert !st.cover
+    assert !st.quit
+    tui_handle_key(mut st, .Cover, 10)
+    assert st.cover
+    assert st.cover_frame == 0
+    tui_handle_key(mut st, .Quit, 10)
+    assert st.quit
+    assert st.cover
 }
 
 test "TUI sort agent filter and help overlay" {
@@ -516,6 +549,11 @@ test "TUI sort agent filter and help overlay" {
     assert help.contains("ayuda")
     assert help.contains("plan de sync")
     tui_handle_key(mut st, .Esc, 10)
+    assert !st.help
+    tui_handle_key(mut st, .Help, 10)
+    assert st.help
+    tui_handle_key(mut st, .Quit, 10)
+    assert st.quit
     assert !st.help
 }
 

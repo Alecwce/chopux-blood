@@ -1,9 +1,21 @@
 namespace chopux_blood
 
+const TUI_RESET: str = "\x1b[0m"
+const TUI_BOLD: str = "\x1b[1m"
+const TUI_CRIMSON: str = "\x1b[38;2;225;29;72m"
+const TUI_GOLD: str = "\x1b[38;2;245;158;11m"
+const TUI_LAGOON: str = "\x1b[38;2;6;182;212m"
+const TUI_PURPLE: str = "\x1b[38;2;167;139;250m"
+const TUI_TEXT: str = "\x1b[38;2;244;240;234m"
+const TUI_MUTED: str = "\x1b[38;2;138;130;142m"
+const TUI_BORDER: str = "\x1b[38;2;104;78;120m"
+const TUI_CRIMSON_BG: str = "\x1b[48;2;225;29;72m"
+const TUI_FOOTER_BG: str = "\x1b[48;2;35;29;43m"
+
 @derive(Copy, std.Eq)
 pub enum TuiKey {
     Up, Down, PageUp, PageDown, Home, End, NextTab, PrevTab, TabNum(u64),
-    Search, Enter, Esc, Backspace, Refresh, Quit, Preview, Sort, AgentFilter, Help, Char(u8), None
+    Search, Enter, Esc, Backspace, Refresh, Quit, Preview, Sort, AgentFilter, Help, Cover, Char(u8), None
 }
 
 pub struct TuiState {
@@ -14,6 +26,7 @@ pub struct TuiState {
     help: bool, show_preview: bool, preview: Option<SyncReport>,
     preview_requested: bool, diff_key: str, diff_text: str,
     last_cols: u16, last_rows: u16,
+    cover: bool, cover_frame: u64,
 }
 
 fn tui_state(report: ScanReport) -> TuiState {
@@ -24,6 +37,7 @@ fn tui_state(report: ScanReport) -> TuiState {
         help: false, show_preview: false, preview: .None,
         preview_requested: false, diff_key: "", diff_text: "",
         last_cols: 0u16, last_rows: 0u16,
+        cover: false, cover_frame: 0,
     }
     tui_recompute(mut st)
     st
@@ -65,6 +79,7 @@ pub fn tui_decode_key(data: [u8]) -> TuiKey {
         115 => .Preview
         111 => .Sort
         97 => .AgentFilter
+        99 => .Cover
         63 => .Help
         _ => .Char(b),
     }
@@ -196,8 +211,14 @@ fn tui_handle_key(mut st: TuiState, key: TuiKey, height: u64) {
 }
 
 fn tui_step(mut st: TuiState, key: TuiKey, height: u64) {
+    if st.cover {
+        if key == TuiKey.Quit { st.quit = true }
+        else { st.cover = false; st.cover_frame = 0 }
+        return
+    }
     if st.help {
-        if key == TuiKey.Help || key == TuiKey.Esc || key == TuiKey.Quit { st.help = false }
+        if key == TuiKey.Quit { st.quit = true; st.help = false; return }
+        if key == TuiKey.Help || key == TuiKey.Esc { st.help = false }
         tui_recompute(mut st)
         tui_clamp(mut st, height)
         return
@@ -256,6 +277,7 @@ fn tui_step(mut st: TuiState, key: TuiKey, height: u64) {
                 st.agent_filter = next
             }
         }
+        else if key == TuiKey.Cover { st.cover = true; st.cover_frame = 0 }
         else if key == TuiKey.Help { st.help = true }
         else if key == TuiKey.Quit { st.quit = true }
         if old != st.tab { st.selected = 0; st.scroll = 0 }
@@ -270,9 +292,20 @@ fn tui_status(st: TuiState, i: u64) -> str {
         return "\x1b[38;2;245;158;11mIDENTICAL COPY"
     }
     if st.tab == 1 { return "\x1b[38;2;6;182;212mSHARED" }
-    if st.tab == 4 { return "ISSUE" }
+    if st.tab == 4 { return "\x1b[38;2;167;139;250mISSUE" }
     if st.report.skills[i].invocation_mode == "user-invoked" { return "\x1b[38;2;167;139;250mUSER-INVOKED" }
     "MODEL-INVOKED"
+}
+
+fn tui_row_color(st: TuiState, i: u64) -> str {
+    if st.tab == 0 {
+        if st.report.conflicts[i].drift { return TUI_CRIMSON }
+        return TUI_GOLD
+    }
+    if st.tab == 1 { return TUI_LAGOON }
+    if st.tab == 4 { return TUI_PURPLE }
+    if st.report.skills[i].invocation_mode == "user-invoked" { return TUI_PURPLE }
+    TUI_MUTED
 }
 
 fn tui_details(st: TuiState, i: u64) -> Vec<str> fails { std.Malformed } {
@@ -363,111 +396,401 @@ fn tui_cut(s: str, start: u64, width: u64) -> u64 {
     pos
 }
 
+fn tui_width(s: str) -> u64 {
+    let n = 0u64
+    let pos = 0u64
+    while pos < s.len() {
+        let seq = tui_utf8_len(s.byte(pos))
+        let step = if pos + seq <= s.len() { seq } else { 1u64 }
+        n += tui_cp_width(tui_codepoint(s, pos, step))
+        pos += step
+    }
+    n
+}
+
+fn tui_spaces(n: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < n { out.push(" "); i += 1 }
+    out
+}
+
+fn tui_repeat(ch: str, n: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < n { out.push(ch); i += 1 }
+    out
+}
+
+fn tui_fit(s: str, width: u64) -> str fails { std.Malformed } {
+    if width == 0 { return "" }
+    let text = sanitized(s)?
+    let end = tui_cut(text, 0, width)
+    let piece = slice(text, 0, end)
+    let used = tui_width(piece)
+    if used >= width { return piece.clone() }
+    "${piece}${tui_spaces(width - used)}"
+}
+
 fn tui_height(cols: u16, rows: u16) -> u64 {
-    if rows <= 6 { return 1 }
+    if rows <= 8 { return 1 }
     let space = rows.to_u64() - 4
     if cols >= 90 { space } else { space / 3 }
+}
+
+fn tui_cover_center(mut out: str, row: u64, w: u64, raw: str, color: str) fails { std.Malformed } {
+    let text = sanitized(raw)?
+    let max_w = if w > 2 { w - 2 } else { 1u64 }
+    let end = tui_cut(text, 0, max_w)
+    let piece = slice(text, 0, end)
+    let used = tui_width(piece)
+    let pad = if used < w { (w - used) / 2 } else { 0u64 }
+    out.push("\x1b[${row};1H${tui_spaces(pad)}${color}${piece}${TUI_RESET}")
+}
+
+fn tui_cover_render(st: TuiState, cols: u16, rows: u16, frame: u64) -> str fails { std.Malformed } {
+    let out = "\x1b[0m\x1b[2J\x1b[H"
+    let w = cols.to_u64()
+    let h = rows.to_u64()
+    let r = st.report
+    if w < 58 || h < 16 {
+        let lines: Vec<(str, str)> = [
+            ("◈ ${APP_ENGINE} ${APP_VERSION}", "\x1b[1m\x1b[38;2;225;29;72m"),
+            ("Andean Cyber-Loom", "\x1b[38;2;245;158;11m"),
+            ("skills ${r.skills_found} · únicas ${r.unique_names} · conflictos ${r.conflicts_count}", "\x1b[38;2;6;182;212m"),
+            ("tejiendo skills...", "\x1b[38;2;167;139;250m"),
+        ]
+        let top = if h > lines.len() + 1 { (h - lines.len()) / 2 } else { 1u64 }
+        for i in 0..lines.len() {
+            let row = top + i
+            if row > h { break }
+            tui_cover_center(mut out, row, w, lines[i].0, lines[i].1)?
+        }
+        return out
+    }
+    let emblem: Vec<str> = [
+        "        ╭─────╮        ",
+        "     ╭──┤ ◆ ◆ ├──╮     ",
+        "     │  ╰──┬──╯  │     ",
+        "  ───┤     ◈     ├───  ",
+        "     │  ╭──┴──╮  │     ",
+        "     ╰──┤ ◆ ◆ ├──╯     ",
+        "        ╰─────╯        ",
+    ]
+    let colors: Vec<str> = [
+        "\x1b[38;2;225;29;72m", "\x1b[38;2;225;29;72m",
+        "\x1b[38;2;245;158;11m", "\x1b[38;2;245;158;11m",
+        "\x1b[38;2;6;182;212m",
+        "\x1b[38;2;167;139;250m", "\x1b[38;2;167;139;250m",
+    ]
+    let logo_w = 23u64
+    if w >= 86 && h >= 18 {
+        let start = if h > 14 { (h - 9) / 2 } else { 2u64 }
+        let left = (w - 76) / 2 + 1
+        for i in 0..emblem.len() {
+            let line = emblem[i]
+            let end = tui_cut(line, 0, logo_w)
+            let piece = slice(line, 0, end)
+            out.push("\x1b[${start + i};${left}H${colors[i]}${piece}${TUI_RESET}")
+        }
+        let tx = left + logo_w + 4
+        let tw = w - tx + 1
+        out.push("\x1b[${start + 1};${tx}H\x1b[1m\x1b[38;2;225;29;72mCHOPUX\x1b[0m\x1b[1m\x1b[38;2;244;240;234m·\x1b[0m\x1b[1m\x1b[38;2;245;158;11mBLOOD\x1b[0m")
+        let sub = tui_fit("Andean Cyber-Loom TUI", tw)?
+        out.push("\x1b[${start + 2};${tx}H${TUI_LAGOON}${sub}${TUI_RESET}")
+        let ver = tui_fit("v${APP_VERSION} · Blood 0.0.25", tw)?
+        out.push("\x1b[${start + 3};${tx}H${TUI_MUTED}${ver}${TUI_RESET}")
+        let sep_w = if tw > 28 { 28u64 } else { tw }
+        let sep = tui_repeat("─", sep_w)
+        out.push("\x1b[${start + 4};${tx}H${TUI_BORDER}${sep}${TUI_RESET}")
+        let l1 = tui_fit("skills ${r.skills_found} · únicas ${r.unique_names}", tw)?
+        let l2 = tui_fit("compartidas ${r.shared_count} · conflictos ${r.conflicts_count} · issues ${r.issues_count}", tw)?
+        out.push("\x1b[${start + 5};${tx}H${TUI_TEXT}${l1}${TUI_RESET}")
+        out.push("\x1b[${start + 6};${tx}H${TUI_GOLD}${l2}${TUI_RESET}")
+        let total = if tw >= 34 { 28u64 } else { if tw > 14 { tw - 6 } else { 8u64 } }
+        let filled = if frame >= 9 { total } else { (frame + 1) * total / 9 }
+        let fill_s = tui_repeat("━", filled)
+        let rest_s = tui_repeat("░", total - filled)
+        let bar = "${TUI_GOLD}${fill_s}${TUI_MUTED}${rest_s}${TUI_RESET}"
+        out.push("\x1b[${start + 8};${tx}H${bar} ${TUI_MUTED}tejiendo skills…${TUI_RESET}")
+        if start + 10 <= h {
+            tui_cover_center(mut out, start + 10, w, "pulsa cualquier tecla para entrar · q salir", TUI_MUTED)?
+        }
+        return out
+    }
+    let start = if h > 20 { (h - 17) / 2 } else { 1u64 }
+    let left = if w > logo_w { (w - logo_w) / 2 + 1 } else { 1u64 }
+    for i in 0..emblem.len() {
+        let row = start + i
+        if row > h { break }
+        let line = emblem[i]
+        let end = tui_cut(line, 0, logo_w)
+        let piece = slice(line, 0, end)
+        out.push("\x1b[${row};${left}H${colors[i]}${piece}${TUI_RESET}")
+    }
+    let row0 = start + emblem.len() + 1
+    let lines: Vec<(str, str)> = [
+        ("◈ ${APP_ENGINE} ${APP_VERSION}", "\x1b[1m\x1b[38;2;225;29;72m"),
+        ("Andean Cyber-Loom TUI", "\x1b[38;2;6;182;212m"),
+        ("v${APP_VERSION} · Blood 0.0.25", "\x1b[38;2;138;130;142m"),
+        ("skills ${r.skills_found} · únicas ${r.unique_names} · compartidas ${r.shared_count}", "\x1b[38;2;244;240;234m"),
+        ("conflictos ${r.conflicts_count} · issues ${r.issues_count}", "\x1b[38;2;245;158;11m"),
+    ]
+    for i in 0..lines.len() {
+        let rr = row0 + i
+        if rr > h { break }
+        tui_cover_center(mut out, rr, w, lines[i].0, lines[i].1)?
+    }
+    let bar_row = row0 + lines.len() + 1
+    let total = if w > 48 { 28u64 } else { if w > 22 { w - 16 } else { 8u64 } }
+    let filled = if frame >= 9 { total } else { (frame + 1) * total / 9 }
+    let fill_s = tui_repeat("━", filled)
+    let rest_s = tui_repeat("░", total - filled)
+    let bar_raw = "${fill_s}${rest_s}  tejiendo skills…"
+    if bar_row <= h {
+        tui_cover_center(mut out, bar_row, w, bar_raw, TUI_GOLD)?
+    }
+    if bar_row + 2 <= h {
+        tui_cover_center(mut out, bar_row + 2, w, "pulsa cualquier tecla para entrar · q salir", TUI_MUTED)?
+    }
+    out
 }
 
 fn tui_help_render(cols: u16, rows: u16) -> str fails { std.Malformed } {
     let out = "\x1b[0m\x1b[2J\x1b[H"
     let w = cols.to_u64()
-    let help = [
-        "chopux-blood ${APP_VERSION} · ayuda",
-        "",
-        "j/k ↑/↓       mover selección",
-        "PgUp/PgDn     página    g/G inicio/fin",
-        "1-5/Tab       pestañas (Conflictos, Compartidas, Todas, Invocación, Issues)",
-        "/             buscar en nombre o ruta (Enter confirma, Esc limpia)",
-        "s             abrir/cerrar plan de sync dry-run",
-        "a             ciclar filtro por agente",
-        "o             ordenar: nombre -> agente -> estado",
-        "r             re-escanear    ? cerrar ayuda    q salir",
-    ]
-    let row = 1u64
     let h = rows.to_u64()
-    for line in help {
-        if row > h { break }
-        let text = sanitized(line)?
-        out.push("\x1b[${row};1H${slice(text, 0, tui_cut(text, 0, w))}")
-        row += 1
+    let entries: Vec<(str, str)> = [
+        ("j/k  ↑/↓", "mover selección"),
+        ("PgUp/PgDn g/G", "página, inicio y fin"),
+        ("1-5 Tab Sh-Tab", "pestañas"),
+        ("/", "buscar en nombre o ruta"),
+        ("s", "plan de sync dry-run"),
+        ("a", "ciclar filtro por agente"),
+        ("o", "ordenar: nombre, agente, estado"),
+        ("c", "volver a la portada"),
+        ("r", "re-escanear"),
+        ("?", "cerrar esta ayuda"),
+        ("q / Ctrl-C", "salir"),
+    ]
+    if w < 52 || h < 20 {
+        let lines: Vec<str> = [
+            "◈ ${APP_ENGINE} ${APP_VERSION} · ayuda",
+            "",
+            "j/k ↑/↓       mover selección",
+            "PgUp/PgDn     página    g/G inicio/fin",
+            "1-5/Tab       pestañas",
+            "/             buscar en nombre o ruta",
+            "s             plan de sync dry-run",
+            "a             filtro por agente",
+            "o             ordenar: nombre/agente/estado",
+            "c             portada",
+            "r             re-escanear",
+            "?             cerrar ayuda",
+            "q             salir",
+        ]
+        let row = if h > lines.len() + 2 { (h - lines.len()) / 2 } else { 1u64 }
+        for i in 0..lines.len() {
+            let rr = row + i
+            if rr > h { break }
+            let raw = lines[i]
+            let text = sanitized(raw)?
+            let max_w = if w > 2 { w - 2 } else { 1u64 }
+            let end = tui_cut(text, 0, max_w)
+            let piece = slice(text, 0, end)
+            let color = if i == 0 { TUI_CRIMSON } else if raw.contains("plan de sync") { TUI_GOLD } else { TUI_TEXT }
+            out.push("\x1b[${rr};1H ${color}${piece}${TUI_RESET}")
+        }
+        return out
     }
+    let box_w = if w >= 84 { 78u64 } else { w - 6 }
+    let inner = box_w - 2
+    let title_w = inner - 2
+    let desc_w = inner - 19
+    let box_h = entries.len() + 6
+    let top = if h > box_h + 2 { (h - box_h) / 2 } else { 1u64 }
+    let left = if w > box_w { (w - box_w) / 2 + 1 } else { 1u64 }
+    let rule = tui_repeat("─", inner)
+    out.push("\x1b[${top};${left}H${TUI_BORDER}╭${rule}╮${TUI_RESET}")
+    let title = tui_fit("◈ CHOPUX-BLOOD ${APP_VERSION} · ayuda", title_w)?
+    out.push("\x1b[${top + 1};${left}H${TUI_BORDER}│${TUI_RESET} ${TUI_BOLD}${TUI_CRIMSON}${title}${TUI_RESET} ${TUI_BORDER}│${TUI_RESET}")
+    out.push("\x1b[${top + 2};${left}H${TUI_BORDER}├${rule}┤${TUI_RESET}")
+    for i in 0..entries.len() {
+        let rr = top + 3 + i
+        if rr > h { break }
+        let key = tui_fit(entries[i].0, 16)?
+        let desc = tui_fit(entries[i].1, desc_w)?
+        out.push("\x1b[${rr};${left}H${TUI_BORDER}│${TUI_RESET} ${TUI_GOLD}${key}${TUI_RESET} ${TUI_TEXT}${desc}${TUI_RESET} ${TUI_BORDER}│${TUI_RESET}")
+    }
+    let foot_row = top + 3 + entries.len()
+    let foot = tui_fit("Andean Cyber-Loom 3.0 · pulsa ? o Esc para volver", title_w)?
+    out.push("\x1b[${foot_row};${left}H${TUI_BORDER}├${rule}┤${TUI_RESET}")
+    out.push("\x1b[${foot_row + 1};${left}H${TUI_BORDER}│${TUI_RESET} ${TUI_MUTED}${foot}${TUI_RESET} ${TUI_BORDER}│${TUI_RESET}")
+    out.push("\x1b[${foot_row + 2};${left}H${TUI_BORDER}╰${rule}╯${TUI_RESET}")
     out
 }
 
 pub fn tui_render(st: TuiState, cols: u16, rows: u16) -> str fails { std.Malformed } {
+    if st.cover { return tui_cover_render(st, cols, rows, st.cover_frame)? }
     if st.help { return tui_help_render(cols, rows)? }
     let out = "\x1b[0m\x1b[2J\x1b[H"
     let w = cols.to_u64()
     let h = rows.to_u64()
-    if w < 24 || h < 6 { out.push("${APP_ENGINE} ${APP_VERSION}"); return out }
+    if w < 24 || h < 7 { out.push("${APP_ENGINE} ${APP_VERSION}"); return out }
     let r = st.report
-    let header = "${APP_ENGINE} ${APP_VERSION}   skills ${r.skills_found}   únicas ${r.unique_names}   divergentes ${r.diverged_count}"
-    out.push("\x1b[1m${slice(header, 0, tui_cut(header, 0, w))}\x1b[0m\r\n")
-    let tabs: Vec<str> = ["Conflictos", "Compartidas", "Todas", "Invocación", "Issues"]
-    for t in 0..5 {
-        if t == st.tab { out.push("\x1b[7m") }
-        let label = if w >= 80 { tabs[t].clone() } else { slice(tabs[t], 0, 1) }
-        out.push(" $label(${tui_count(r, t)})\x1b[0m")
+    let sort_label = if st.sort_mode == 1 { "agente" } else if st.sort_mode == 2 { "estado" } else { "nombre" }
+    let agent_label = if st.agent_filter.is_empty() { "todos" } else { st.agent_filter }
+
+    // Fila 1: marca + versión + firma Andean Cyber-Loom.
+    let brand_raw = "◈ ${APP_ENGINE} ${APP_VERSION}"
+    let brand = sanitized(brand_raw)?
+    let brand_w = tui_width(brand)
+    let tag = "Andean Cyber-Loom"
+    let tag_w = tui_width(tag)
+    if w >= brand_w + tag_w + 4 {
+        let gap = w - brand_w - tag_w - 1
+        out.push("\x1b[1;1H${TUI_BOLD}${TUI_CRIMSON}${brand}${TUI_RESET}${tui_spaces(gap)}${TUI_PURPLE}${tag}${TUI_RESET}")
+    } else {
+        let end = tui_cut(brand, 0, w)
+        out.push("\x1b[1;1H${TUI_BOLD}${TUI_CRIMSON}${slice(brand, 0, end)}${TUI_RESET}")
     }
+
+    // Fila 2: pestañas tipo chip.
+    let tabs: Vec<str> = ["Conflictos", "Compartidas", "Todas", "Invocación", "Issues"]
+    let col = 1u64
+    for t in 0..5 {
+        let label = if w >= 80 { tabs[t].clone() } else { slice(tabs[t], 0, 1) }
+        let chip_raw = " ${t + 1} ${label} ${tui_count(r, t)} "
+        let chip = sanitized(chip_raw)?
+        let chip_w = tui_width(chip)
+        if col + chip_w > w + 1 { break }
+        if t == st.tab {
+            out.push("\x1b[2;${col}H${TUI_BOLD}${TUI_CRIMSON_BG}\x1b[38;2;255;255;255m${chip}${TUI_RESET}")
+        } else {
+            out.push("\x1b[2;${col}H${TUI_MUTED}${chip}${TUI_RESET}")
+        }
+        col += chip_w
+    }
+
+    // Fila 3: métricas + filtro/orden.
+    let stats_raw = "skills ${r.skills_found} · únicas ${r.unique_names} · compartidas ${r.shared_count} · conflictos ${r.conflicts_count} · issues ${r.issues_count}"
+    let stats = sanitized(stats_raw)?
+    let stats_w = tui_width(stats)
+    let mode_raw = "agente ${agent_label} · orden ${sort_label}"
+    let mode = sanitized(mode_raw)?
+    let mode_w = tui_width(mode)
+    if w >= stats_w + mode_w + 3 {
+        let gap = w - stats_w - mode_w
+        out.push("\x1b[3;1H${TUI_LAGOON}${stats}${TUI_RESET}${tui_spaces(gap)}${TUI_MUTED}${mode}${TUI_RESET}")
+    } else {
+        let end = tui_cut(stats, 0, w)
+        out.push("\x1b[3;1H${TUI_LAGOON}${slice(stats, 0, end)}${TUI_RESET}")
+    }
+
     let height = tui_height(cols, rows)
     let wide = w >= 90
     let left = if wide { w / 3 } else { w }
-    let x = if wide { left + 2 } else { 1u64 }
-    let y = if wide { 3u64 } else { 3 + height }
-    if st.indices.is_empty() { out.push("\x1b[3;1HSin resultados") }
+    let right_x = if wide { left + 3 } else { 1u64 }
+    let right_w = if wide { w - right_x + 1 } else { w }
+    let content_top = 4u64
+    let y = if wide { content_top } else { content_top + height }
+
+    if wide {
+        let sep_row = content_top
+        while sep_row < h {
+            out.push("\x1b[${sep_row};${left + 1}H\x1b[38;2;62;54;74m│${TUI_RESET}")
+            sep_row += 1
+        }
+    }
+
+    if st.indices.is_empty() {
+        out.push("\x1b[${content_top};1H${TUI_MUTED}Sin resultados${TUI_RESET}")
+    }
     for line in 0..height {
         let pos = line + st.scroll
         if pos >= st.indices.len() { break }
         let idx = st.indices[pos]
         let name = sanitized(tui_name(r, st.tab, idx))?
-        out.push("\x1b[${line + 3};1H")
-        if pos == st.selected { out.push("\x1b[7m> ") } else { out.push("  ") }
-        let room = if left > 2 { left - 2 } else { 1 }
-        out.push("${slice(name, 0, tui_cut(name, 0, room))}\x1b[0m")
+        let room = if left > 3 { left - 2 } else { 1u64 }
+        let end = tui_cut(name, 0, room)
+        let name_fit = slice(name, 0, end)
+        let row = content_top + line
+        if pos == st.selected {
+            let bar = tui_fit("▸ ${name_fit}", left)?
+            out.push("\x1b[${row};1H${TUI_BOLD}${TUI_CRIMSON_BG}\x1b[38;2;255;255;255m${bar}${TUI_RESET}")
+        } else {
+            let used = tui_width(name_fit)
+            let pad = if used < room { tui_spaces(room - used) } else { "" }
+            let color = tui_row_color(st, idx)
+            out.push("\x1b[${row};1H${color}· ${TUI_RESET}${TUI_TEXT}${name_fit}${pad}${TUI_RESET}")
+        }
     }
+
     if st.show_preview {
-        let row = 3u64
-        out.push("\x1b[${row};${x}H\x1b[1m${slice("PLAN SYNC (dry-run)", 0, tui_cut("PLAN SYNC (dry-run)", 0, w - x + 1))}\x1b[0m")
-        row += 1
+        let row0 = if wide { content_top } else { y }
+        let px = right_x
+        let title = "◈ PLAN SYNC (dry-run)"
+        let title_fit = slice(title, 0, tui_cut(title, 0, right_w))
+        out.push("\x1b[${row0};${px}H${TUI_BOLD}${TUI_GOLD}${title_fit}${TUI_RESET}")
+        let row = row0 + 1
         if st.preview is .Some(plan) {
-            let summary = "${plan.mode} · previstas ${plan.planned_count} · aplicadas ${plan.applied_count} · omitidas ${plan.skipped_count} · errores ${plan.errors_count}"
-            let stext = sanitized(summary)?
-            out.push("\x1b[${row};${x}H${slice(stext, 0, tui_cut(stext, 0, w - x + 1))}")
-            row += 1
-            if plan.actions.is_empty() {
-                out.push("\x1b[${row};${x}HSin acciones pendientes")
+            let summary_raw = "${plan.mode} · previstas ${plan.planned_count} · aplicadas ${plan.applied_count} · omitidas ${plan.skipped_count} · errores ${plan.errors_count}"
+            let summary = sanitized(summary_raw)?
+            let send = tui_cut(summary, 0, right_w)
+            if row < h {
+                out.push("\x1b[${row};${px}H${TUI_LAGOON}${slice(summary, 0, send)}${TUI_RESET}")
+                row += 1
+            }
+            if plan.actions.is_empty() && row < h {
+                out.push("\x1b[${row};${px}H${TUI_MUTED}Sin acciones pendientes${TUI_RESET}")
+                row += 1
             }
             for action in plan.actions {
                 if row >= h { break }
-                let line_raw = "${action.kind} ${action.skill} [${action.agent}] ${action.target}"
+                let line_raw = "  ${action.kind} ${action.skill} [${action.agent}] ${action.target}"
                 let line = sanitized(line_raw)?
-                out.push("\x1b[${row};${x}H${slice(line, 0, tui_cut(line, 0, w - x + 1))}")
+                let lend = tui_cut(line, 0, right_w)
+                let color = if action.kind == "skipped_diverged" { TUI_CRIMSON }
+                    else if action.kind == "link_skill" { TUI_GOLD }
+                    else { TUI_LAGOON }
+                out.push("\x1b[${row};${px}H${color}${slice(line, 0, lend)}${TUI_RESET}")
                 row += 1
             }
-        } else {
-            out.push("\x1b[${row};${x}HCalculando plan...")
+        } else if row < h {
+            out.push("\x1b[${row};${px}H${TUI_MUTED}Calculando plan...${TUI_RESET}")
         }
     } else if st.selected < st.indices.len() {
         let i = st.indices[st.selected]
-        out.push("\x1b[$y;${x}H${tui_status(st, i)}\x1b[0m")
-        let row = y + 1
+        let row0 = y
+        let status = tui_status(st, i)
+        if row0 < h {
+            out.push("\x1b[${row0};${right_x}H${TUI_BOLD}${status}${TUI_RESET}")
+        }
+        let row = row0 + 1
         for detail in tui_details(st, i)? {
+            let color = if detail.starts_with("- ") { TUI_CRIMSON }
+                else if detail.starts_with("+ ") { TUI_LAGOON }
+                else if detail.starts_with("SHA-256:") { TUI_MUTED }
+                else if detail.starts_with("Inspeccionar diff") { TUI_GOLD }
+                else if detail.starts_with("Unificar copias") { TUI_GOLD }
+                else { TUI_TEXT }
             let start = 0u64
             while start < detail.len() && row < h {
-                let end = tui_cut(detail, start, w - x + 1)
-                out.push("\x1b[$row;${x}H${slice(detail, start, end)}")
+                let end = tui_cut(detail, start, right_w)
+                if end <= start { break }
+                out.push("\x1b[${row};${right_x}H${color}${slice(detail, start, end)}${TUI_RESET}")
                 row += 1
                 start = end
             }
         }
     }
+
     let filter = sanitized(st.filter)?
-    let sort_label = if st.sort_mode == 1 { "agente" } else if st.sort_mode == 2 { "estado" } else { "nombre" }
-    let agent_label = if st.agent_filter.is_empty() { "todos" } else { st.agent_filter }
-    let footer = if st.searching { "Buscar: $filter" } else if !st.notice.is_empty() { st.notice.clone() }
-        else { "/$filter  [$agent_label/$sort_label]  s sync  a agente  o orden  ? ayuda  q salir" }
-    out.push("\x1b[$h;1H\x1b[7m${slice(footer, 0, tui_cut(footer, 0, w))}\x1b[0m")
+    let footer_raw = if st.searching { "▸ Buscar: ${filter}▌" }
+        else if !st.notice.is_empty() { st.notice.clone() }
+        else { "/${filter}  [${agent_label}/${sort_label}]  s sync  a agente  o orden  c portada  ? ayuda  q salir" }
+    let footer = tui_fit(footer_raw, w)?
+    out.push("\x1b[${h};1H${TUI_FOOTER_BG}${TUI_TEXT}${footer}${TUI_RESET}")
     out
 }
 
@@ -531,6 +854,29 @@ fn tui_loop(fd: std.os.Fd, mut st: TuiState, roots: Vec<DiscoveredRoot>, issues:
     let utf8 = std.bytes.Bytes.new()
     let needed = 0u64
     while !st.quit {
+        if st.cover {
+            let size = std.sys.Tty.winsize(fd)?
+            std.sys.Stdio.write_out(tui_cover_render(st, size.cols, size.rows, st.cover_frame)?)?
+            events.clear()
+            let ready = std.sys.Poll.wait(mut poll, mut events, .Some(90000000u64))?
+            if ready > 0 {
+                let buf = std.bytes.Bytes.new()
+                let count = std.sys.Stdio.read_in_max(mut buf, 1)?
+                if count > 0 {
+                    let b = buf.view_of()[0]
+                    if b == 113 || b == 3 { st.quit = true }
+                }
+                st.cover = false
+                st.cover_frame = 0
+                continue
+            }
+            st.cover_frame += 1
+            if st.cover_frame >= 9 {
+                st.cover = false
+                st.cover_frame = 0
+            }
+            continue
+        }
         if st.rescan {
             st.report = scan_cached(roots, issues, true, cache)
             st.rescan = false
@@ -610,6 +956,8 @@ fn tui_run(report: ScanReport, roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue
         return 2u8
     }
     let st = tui_state(report)
+    st.cover = true
+    st.cover_frame = 0
     let fd = std.os.from_raw(0)
     let code = try { tui_session(fd, mut st, roots, issues, cache, preview)? } catch {
         std.sys.IoError { .. } => 1u8

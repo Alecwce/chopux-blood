@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#231d2b"/>
+      <stop offset="1" stop-color="#120f18"/>
+    </linearGradient>
+    <linearGradient id="loom" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e11d48"/>
+      <stop offset="0.5" stop-color="#f59e0b"/>
+      <stop offset="1" stop-color="#06b6d4"/>
+    </linearGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bg)"/>
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="none" stroke="url(#loom)" stroke-width="5" opacity="0.9"/>
+  <g filter="url(#glow)">
+    <path d="M128 42 L190 96 L128 214 L66 96 Z" fill="none" stroke="url(#loom)" stroke-width="8" stroke-linejoin="round"/>
+    <path d="M128 70 L162 100 L128 170 L94 100 Z" fill="#e11d48" opacity="0.92"/>
+    <path d="M128 88 L146 103 L128 142 L110 103 Z" fill="#f59e0b"/>
+    <path d="M128 100 L138 106 L128 128 L118 106 Z" fill="#141019"/>
+    <circle cx="128" cy="107" r="4" fill="#06b6d4"/>
+    <path d="M66 96 L128 112 L190 96" fill="none" stroke="#f59e0b" stroke-width="4" opacity="0.75"/>
+    <path d="M128 112 L128 214" fill="none" stroke="#a78bfa" stroke-width="4" opacity="0.75"/>
+  </g>
+  <circle cx="66" cy="96" r="6" fill="#e11d48"/>
+  <circle cx="190" cy="96" r="6" fill="#06b6d4"/>
+  <circle cx="128" cy="214" r="7" fill="#f59e0b"/>
+</svg>

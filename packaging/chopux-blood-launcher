@@ -1,0 +1,64 @@
+#!/bin/sh
+# Lanzador de escritorio para chopux-blood --tui --auto.
+# Busca el binario, elige un emulador de terminal disponible y abre la TUI.
+set -eu
+
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+BIN="${CHOPUX_BLOOD_BIN:-}"
+
+if [ -z "$BIN" ]; then
+  if [ -x "$SELF_DIR/chopux-blood" ]; then
+    BIN="$SELF_DIR/chopux-blood"
+  elif command -v chopux-blood >/dev/null 2>&1; then
+    BIN="$(command -v chopux-blood)"
+  elif [ -x "$HOME/.local/bin/chopux-blood" ]; then
+    BIN="$HOME/.local/bin/chopux-blood"
+  elif [ -x /usr/local/bin/chopux-blood ]; then
+    BIN="/usr/local/bin/chopux-blood"
+  fi
+fi
+
+if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+  msg="No se encontró chopux-blood. Instálalo con packaging/install.sh o el paquete .deb."
+  printf '%s\n' "$msg" >&2
+  if command -v notify-send >/dev/null 2>&1; then
+    notify-send "Chopux Blood" "$msg" >/dev/null 2>&1 || true
+  fi
+  exit 1
+fi
+
+launch() {
+  term="$1"
+  if ! command -v "$term" >/dev/null 2>&1; then
+    return 1
+  fi
+  case "$term" in
+    gnome-terminal|kgx|wezterm)
+      if [ "$term" = "wezterm" ]; then
+        exec "$term" start -- "$BIN" --tui --auto
+      else
+        exec "$term" -- "$BIN" --tui --auto
+      fi
+      ;;
+    xfce4-terminal)
+      exec "$term" -x "$BIN" --tui --auto
+      ;;
+    kitty|foot)
+      exec "$term" "$BIN" --tui --auto
+      ;;
+    *)
+      exec "$term" -e "$BIN" --tui --auto
+      ;;
+  esac
+}
+
+for term in x-terminal-emulator gnome-terminal konsole kitty alacritty foot xfce4-terminal wezterm xterm st urxvt; do
+  launch "$term" && exit 0
+done
+
+msg="No se encontró un emulador de terminal (prueba gnome-terminal, konsole, kitty, alacritty o xterm)."
+printf '%s\n' "$msg" >&2
+if command -v notify-send >/dev/null 2>&1; then
+  notify-send "Chopux Blood" "$msg" >/dev/null 2>&1 || true
+fi
+exit 1
