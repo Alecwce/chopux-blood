@@ -1,6 +1,6 @@
 namespace chopux_blood
 
-const APP_VERSION: str = "0.7.0"
+const APP_VERSION: str = "0.8.0"
 const APP_ENGINE: str = "chopux-blood"
 
 @derive(std.Json)

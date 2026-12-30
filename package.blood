@@ -1,6 +1,6 @@
 Package {
     name: "chopux_blood"
-    version: "0.7.0"
+    version: "0.8.0"
     entry: "chopux_blood.main"
     caps: [.Fs, .Stdio, .Env, .Tty]
 }
