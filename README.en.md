@@ -6,7 +6,7 @@ Ultra-fast AI agent *skill*, rule, and subagent auditor, diagnostics tool (`doct
 
 - **14 native Blood modules**, zero external runtime dependencies (`ldd` links only `libc.so.6`).
 - **~1.1 MB** stripped ELF binary vs. **76 MB** desktop Tauri/WebKit clients.
-- **67/67 tests** (`MemFs`, real `TempDir`, symlinks, YAML, SHA-256, incremental cache v2, snapshot diff, TUI, plan-bound `dedupe`/`sync` with rollback, `doctor`, MCP, shell completions) and **0 `blood lint` / `--dead` findings**.
+- **Automated Blood test suite** (`MemFs`, real `TempDir`, symlinks, YAML, SHA-256, incremental cache v2, snapshot diff, TUI, plan-bound `dedupe`/`sync` with rollback and verified backup cleanup, `doctor`, MCP, shell completions) and **0 `blood lint` / `--dead` findings**.
 - **Scanner JSON parity verified**: `./bench/compare.sh` verifies 100% JSON parity **solely for `ScanReport`** against the Rust reference scanner (`bench/rust_scanner.rs`); it does not imply parity for the entire product (TUI, `sync`, `doctor`, MCP).
 
 Author: **Alex II Lazo** (`@Alecwce`) · **Ryukami Labs** · **MIT** License.
@@ -22,11 +22,12 @@ Author: **Alex II Lazo** (`@Alecwce`) · **Ryukami Labs** · **MIT** License.
 - **Real YAML & `.mdc` parser**: UTF-8 BOM, CRLF, required closing delimiters (`---`/`...`), root + `policy:` keys, literal/folded blocks (`|`/`>`), escapes, `#` comments, `globs`, `alwaysApply`, `agents/openai.yaml`, and `invocation_mode` (`user-invoked` / `model-invoked` + `invocation_mismatch`).
 - **SHA-256 drift detection**: distinguishes **`identical_copy`** (safe to deduplicate) from **`diverged`** (unsynchronized content).
 - **Plan-bound safe deduplication & sync (`--dedupe`, `--sync`)**:
-  - **Dry-run by default**; emits a deterministic **`plan_id` SHA-256** bound to mode, hub, `keep_backups`, targets, canonicalized roots, inventory, directory trees, symlink targets, and backup slots.
-  - `--apply` requires **`--plan-id <ID>`** or **`--plan-file <FILE>`**; any file mutation after the dry-run invalidates the plan (`plan_stale`) with **zero writes**.
+  - **Dry-run by default**; emits a deterministic **`plan_id` SHA-256** bound to mode, hub, `keep_backups`, `max_files`, target filter and destinations, canonicalized roots, inventory, directory trees, symlink targets, and backup slots.
+  - With `--targets`, all writes (links, backups, renames, and deduplication) are strictly restricted to selected, installed destination roots via exact canonical ancestry checks (never substring matching). Empty filters after trimming (e.g. `","`) are rejected.
+  - `--apply` requires **`--plan-id <ID>`** or **`--plan-file <FILE>`**; any file mutation or effective option change after the dry-run invalidates the plan (`plan_stale`) with **zero writes**.
   - Protects existing files, directories, and dangling symlinks; never overwrites silently.
-  - Defers `.chopux-bak` cleanup until the whole batch succeeds (or preserves them with `--keep-backups`).
-  - Performs **in-memory journal reverse rollback** if an I/O failure occurs mid-batch; if an external change prevents safe rollback, keeps the backup intact and reports `rollback_failed`. *Limitation:* an in-memory journal does **not** recover from `SIGKILL` or power loss; in that case deferred `.chopux-bak` backups remain on disk and `chopux-blood doctor` flags them as `DR-CFG-002`.
+  - Defers `.chopux-bak` cleanup until the whole batch succeeds (or preserves them with `--keep-backups`). Before removing any backup, re-verifies the symlink target, source directory digest, and backup identity/digest; on uncertainty it retains the backup in `backups_kept` and reports pending cleanup.
+  - Performs **in-memory journal reverse rollback** if an I/O failure occurs mid-batch. *Limitations:* an in-memory journal does **not** recover from `SIGKILL` or power loss (deferred `.chopux-bak` backups remain on disk and `doctor` flags them as `DR-CFG-002`); additionally, Blood `0.0.25` `std.sys.Fs` lacks `RENAME_NOREPLACE`, leaving a narrow TOCTOU window between `lstat` and `rename` under concurrent external writes.
 - **Chopux Doctor (`doctor`, `doctor --json`)**: strictly **read-only** diagnostics (never even writes `--cache`). Detects:
   - Duplicate skills (`DR-DUP-001` identical copies, `DR-DUP-002` same content under different names).
   - Diverged content (`DR-DIV-001`).
@@ -95,8 +96,8 @@ chopux-blood --auto --max-files 20000 --cache ~/.cache/chopux-blood.json
 # Safe plan-bound deduplication / synchronization
 chopux-blood --dedupe --json > plan.json
 chopux-blood --dedupe --apply --plan-file plan.json
-chopux-blood --sync --targets global,antigravity,opencode,codex
-chopux-blood --sync --apply --plan-id <PLAN_ID_SHA256> --keep-backups
+chopux-blood --sync --targets global,antigravity,opencode,codex --keep-backups
+chopux-blood --sync --targets global,antigravity,opencode,codex --keep-backups --apply --plan-id <PLAN_ID_SHA256>
 
 # Snapshots, diff, and CI gates
 chopux-blood --auto --save-snapshot baseline.json

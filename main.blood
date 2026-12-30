@@ -60,6 +60,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         let plan_file = ""
         let completions = ""
         let max_files: u64 = MAX_FILES
+        let max_files_set = false
         let env_home: Option<str> = provide { std.sys.SystemEnv } { std.sys.Env.var("HOME") }
         let base = ""
         if env_home is .Some(h) { base = h.clone() }
@@ -109,6 +110,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                         return 2u8
                     }
                     max_files = parsed
+                    max_files_set = true
                 } else { snapshot = a.clone() }
                 pending = ""
             } else if options && i == 0 && a == "doctor" {
@@ -174,7 +176,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             if doctor || interactive || as_json || sync || dedupe || apply || details || automatic || !cache.is_empty() ||
                 !snapshot.is_empty() || !diff_path.is_empty() || !roots.is_empty() || !hub.is_empty() ||
                 !targets.is_empty() || conflict || drift || changes || !local || !plan_id.is_empty() ||
-                !plan_file.is_empty() || keep_backups || strict {
+                !plan_file.is_empty() || keep_backups || strict || max_files_set {
                 std.sys.Stdio.eprintln("Error: --mcp no se combina con otros modos o argumentos; usa las tools MCP")
                 return 2u8
             }
@@ -235,6 +237,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             let opts = SyncOptions {
                 home: base, hub: hub, targets: targets, sources: roots,
                 expected_plan_id: expected, keep_backups: keep_backups,
+                max_files: max_files,
             }
             let plan = sync_plan(opts, mode, apply)
             if as_json { std.sys.Stdio.write_out("${std.json.encode(plan)}\n")? }
@@ -287,6 +290,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         }
         if interactive {
             let preview = sync_options(base, hub, targets, sources)
+            preview.keep_backups = keep_backups
+            preview.max_files = max_files
             let code = tui_run(report, roots, issues, cache, preview)
             if code != 0 { return code }
             return ci_exit(report, conflict, drift, changes)

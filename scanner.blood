@@ -252,10 +252,6 @@ fn scan_readonly(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bo
     scan_inventory_opts(roots, issues, details, cache, false, true, max_files)
 }
 
-priv fn scan_inventory(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool, cache: str, physical: bool) -> ScanReport needs { std.sys.Fs } {
-    scan_inventory_opts(roots, issues, details, cache, physical, false, MAX_FILES)
-}
-
 priv fn scan_inventory_opts(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, details: bool, cache: str, physical: bool, read_only: bool, max_files: u64) -> ScanReport needs { std.sys.Fs } {
     let agents = Vec.new<str>()
     let limit = if max_files == 0 { MAX_FILES } else { max_files }

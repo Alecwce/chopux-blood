@@ -6,7 +6,7 @@ Auditor, diagnosticador (`doctor`), sincronizador seguro con `plan_id`, servidor
 
 - **14 módulos propios** en Blood puro, cero dependencias externas de runtime (`ldd` depende únicamente de `libc.so.6`).
 - **~1.2 MB** ELF nativo frente a **76 MB** de un cliente de escritorio Tauri/WebKit.
-- **67/67 pruebas** (`MemFs`, `TempDir`, symlinks, YAML, SHA-256, caché v2, diff, TUI, dedupe/sync con `plan_id` + rollback, `doctor`, MCP, autocompletado) y **0 hallazgos en `blood lint`**.
+- **Pruebas automatizadas en Blood** (`MemFs`, `TempDir`, symlinks, YAML, SHA-256, caché v2, diff, TUI, dedupe/sync con `plan_id` + rollback + limpieza verificada, `doctor`, MCP, autocompletado) y **0 hallazgos en `blood lint`**.
 - **Paridad del escáner verificada**: `./bench/compare.sh` verifica paridad JSON 100 % únicamente para **`ScanReport`** frente al escáner de referencia en Rust (`bench/rust_scanner.rs`); no implica paridad de todo el producto (TUI, `sync`, `doctor`, MCP).
 
 Autor: **Alex II Lazo** (`@Alecwce`) · **Ryukami Labs** · Licencia **MIT**.
@@ -28,10 +28,11 @@ Autor: **Alex II Lazo** (`@Alecwce`) · **Ryukami Labs** · Licencia **MIT**.
   - Directorios o archivos inaccesibles / `permission_denied` (`DR-ACC-001`).
   - Skills compartidas correctamente por symlink o identidad física (`DR-SHR-001`).
 - **Deduplicación y sincronización con vinculación de plan (`--dedupe`, `--sync`)**:
-  - *Dry-run* por defecto con **`plan_id`** determinista (SHA-256 del modo, hub, `keep_backups`, targets, raíces canonicalizadas, inventario, árboles recursivos, symlinks y estado de destinos).
-  - `--apply` exige **`--plan-id <ID>`** o **`--plan-file <plan.json>`**. Si cambia cualquier archivo después del dry-run, el plan se invalida (`plan_stale`) y aborta con **0 escrituras**.
-  - Nunca sobrescribe archivos, symlinks ni respaldos `.chopux-bak` existentes (verificación fail-closed con `lstat`).
-  - Ejecuta con **journal en memoria y rollback inverso** ante fallos de I/O durante la ejecución; conserva respaldos con `--keep-backups` o cuando existe incertidumbre. *Limitación:* un journal en memoria **no** recupera un corte de energía ni `SIGKILL`; en ese caso los respaldos `.chopux-bak` diferidos permanecen en disco y `chopux-blood doctor` los señala como `DR-CFG-002`.
+  - *Dry-run* por defecto con **`plan_id`** determinista (SHA-256 del modo, hub, `keep_backups`, `max_files`, filtro y destinos ordenados, raíces canonicalizadas, inventario, árboles recursivos, symlinks y estado de destinos).
+  - Con `--targets`, todas las escrituras (enlaces, respaldos, renombrados y deduplicación) se limitan estrictamente a las raíces de destino seleccionadas e instaladas usando coincidencia canónica exacta (nunca por subcadena de ruta). Filtros vacíos tras normalizar (p. ej. `","`) se rechazan.
+  - `--apply` exige **`--plan-id <ID>`** o **`--plan-file <plan.json>`**. Si cambia cualquier archivo o parámetro con efecto real después del dry-run, el plan se invalida (`plan_stale`) y aborta con **0 escrituras**.
+  - Nunca sobrescribe archivos, symlinks ni respaldos `.chopux-bak` existentes (verificación fail-closed con `lstat`). Antes de borrar un respaldo, vuelve a comprobar enlace, origen y digest/identidad del propio respaldo; ante cualquier incertidumbre lo conserva en `backups_kept` y reporta `limpieza_pendiente`.
+  - Ejecuta con **journal en memoria y rollback inverso** ante fallos de I/O durante la ejecución. *Limitaciones:* un journal en memoria **no** recupera un corte de energía ni `SIGKILL` (en ese caso los respaldos `.chopux-bak` diferidos permanecen en disco y `chopux-blood doctor` los señala como `DR-CFG-002`); además, Blood `0.0.25` `std.sys.Fs` no expone `RENAME_NOREPLACE`, por lo que existe una ventana TOCTOU residual entre `lstat` y `rename` ante un actor externo concurrente.
 - **Servidor MCP por stdio (`--mcp`)**: JSON-RPC 2.0 (sin red) con tools `scan_skills`, `doctor`, `diff_snapshot`, `plan_sync` y `apply_sync` (esta última exige `confirm: true` **y** `plan_id` vigente). Ver [docs/mcp-integration.md](docs/mcp-integration.md).
 - **TUI interactiva Andean Cyber-Loom (`--tui`)**: portada animada, 5 pestañas (`Conflictos`, `Compartidas`, `Todas`, `Invocación`, `Issues`), búsqueda `/`, panel de sync dry-run (`s`), diff textual acotado y seguro, filtro por agente (`a`), orden (`o`), ayuda (`?`).
 - **Caché incremental v2, snapshots, diff y gates CI**: `--cache FILE` incluye identidad física y `ctime` de `agents/openai.yaml`; `--max-files N` permite escalar más allá del límite por defecto de `5000` entradas.
@@ -93,9 +94,9 @@ chopux-blood --auto --max-files 20000 --json
 # Flujo seguro de deduplicación / sincronización vinculado a plan_id
 chopux-blood --dedupe --json > plan.json
 chopux-blood --dedupe --apply --plan-file plan.json
-# o pasando el ID directamente:
-chopux-blood --sync --targets global,antigravity,opencode,codex
-chopux-blood --sync --apply --plan-id <PLAN_ID_SHA256> --keep-backups
+# o pasando el ID directamente (con las mismas opciones --targets y --keep-backups):
+chopux-blood --sync --targets global,antigravity,opencode,codex --keep-backups
+chopux-blood --sync --targets global,antigravity,opencode,codex --keep-backups --apply --plan-id <PLAN_ID_SHA256>
 
 # Interfaz interactiva TUI y servidor MCP
 chopux-blood --tui --auto
@@ -156,7 +157,7 @@ chopux-blood/
 ├── completions.blood   # Generador de autocompletado bash / zsh / fish
 ├── tui.blood           # TUI interactiva Andean Cyber-Loom (std.sys.Tty)
 ├── mcp.blood           # Servidor MCP stdio (JSON-RPC 2.0, 5 tools)
-├── tests.blood         # 67 pruebas (MemFs, TempDir, integridad, doctor, MCP, TUI)
+├── tests.blood         # Suite automatizada (MemFs, TempDir, integridad, doctor, MCP, TUI)
 ├── schema/             # JSON Schema v1 (scan, diff, sync, doctor)
 ├── docs/               # Integración MCP, notas UI y prompt Stitch
 ├── bench/              # Benchmark Blood vs Rust std puro + gate (--gate)

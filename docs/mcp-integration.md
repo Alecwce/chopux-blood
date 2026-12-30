@@ -132,5 +132,6 @@ rm -rf "$TMPD"
 - Tamaño máximo por mensaje: **256 KiB** (`MCP_MAX_LINE`); los mensajes mayores se descartan por completo hasta el siguiente salto de línea y devuelven `-32600` sin afectar la siguiente petición válida.
 - Bytes UTF-8 inválidos en stdin devuelven `-32700` sin tumbar el servidor.
 - Notificaciones sin `id` no generan respuesta; peticiones con `"id": null` devuelven `-32600` conforme a JSON-RPC 2.0.
-- `keep_backups` forma parte del `plan_id`: cambia `keep_backups` solo volviendo a llamar `plan_sync`.
-- El journal de rollback de `apply_sync` vive en memoria: revierte ante errores de I/O durante la ejecución, pero **no** ante `SIGKILL` o corte de energía (los respaldos `.chopux-bak` diferidos quedan en disco y `doctor` los reporta como `DR-CFG-002`).
+- `keep_backups`, `targets` y `max_files` forman parte del `plan_id`: cambia cualquiera de ellos solo volviendo a llamar `plan_sync`.
+- Tanto `plan_sync` como `apply_sync` aceptan `max_files` (entero `>= 1`) y rechazan `targets` vacíos tras normalizar (p. ej. `","`).
+- El journal de rollback de `apply_sync` vive en memoria: revierte ante errores de I/O durante la ejecución, pero **no** ante `SIGKILL` o corte de energía (los respaldos `.chopux-bak` diferidos quedan en disco y `doctor` los reporta como `DR-CFG-002`). Además, `std.sys.Fs` en Blood `0.0.25` no expone `RENAME_NOREPLACE`, por lo que existe una ventana TOCTOU residual entre `lstat` y `rename`.

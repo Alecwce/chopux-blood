@@ -611,6 +611,7 @@ fn apply_with_plan(home: str, hub: str, targets: str, mode: str) -> SyncReport n
     let opts = SyncOptions {
         home: home.clone(), hub: hub.clone(), targets: targets.clone(),
         sources: [], expected_plan_id: preview.plan_id, keep_backups: false,
+        max_files: MAX_FILES,
     }
     sync_plan(opts, mode, true)
 }
@@ -834,6 +835,7 @@ test "sync requires plan_id and invalidates on drift or new file" {
         let stale = sync_plan(SyncOptions {
             home: "/h", hub: "", targets: "", sources: [],
             expected_plan_id: dry.plan_id, keep_backups: false,
+            max_files: MAX_FILES,
         }, "sync", true)
         assert !stale.plan_valid
         assert stale.dry_run
@@ -864,6 +866,7 @@ test "sync keep_backups retains backup and load_plan_file validates dry run" {
         let opts_dry = SyncOptions {
             home: "/h", hub: "", targets: "", sources: [],
             expected_plan_id: "", keep_backups: true,
+            max_files: MAX_FILES,
         }
         let dry = sync_plan(opts_dry, "dedupe", false)
         std.sys.write_text("/plan.json", std.json.encode(dry))?
@@ -872,6 +875,7 @@ test "sync keep_backups retains backup and load_plan_file validates dry run" {
         let r = sync_plan(SyncOptions {
             home: "/h", hub: "", targets: "", sources: [],
             expected_plan_id: dry.plan_id, keep_backups: true,
+            max_files: MAX_FILES,
         }, "dedupe", true)
         assert r.applied_count == 1
         assert r.errors_count == 0
@@ -900,8 +904,8 @@ test "sync rollback restores directory and protects externally swapped symlink" 
         std.sys.Fs.symlink("/h/.agents/skills/demo", "/h/.codex/skills/demo")?
         std.sys.Fs.symlink("/h/.agents/skills/demo", "/h/.gemini/skills/demo")?
         let journal: Vec<AppliedOp> = [
-            AppliedOp { action_index: 0, kind: "dedupe_symlink", target: "/h/.codex/skills/demo", backup: "/h/.codex/skills/demo.chopux-bak", source: "/h/.agents/skills/demo" },
-            AppliedOp { action_index: 1, kind: "link_skill", target: "/h/.gemini/skills/demo", backup: "", source: "/h/.agents/skills/demo" },
+            AppliedOp { action_index: 0, kind: "dedupe_symlink", target: "/h/.codex/skills/demo", backup: "/h/.codex/skills/demo.chopux-bak", source: "/h/.agents/skills/demo", source_digest: "", backup_id: "", backup_digest: "" },
+            AppliedOp { action_index: 1, kind: "link_skill", target: "/h/.gemini/skills/demo", backup: "", source: "/h/.agents/skills/demo", source_digest: "", backup_id: "", backup_digest: "" },
         ]
         rollback_journal(mut r, journal)
         assert r.rolled_back_count == 2
@@ -924,7 +928,7 @@ test "sync rollback restores directory and protects externally swapped symlink" 
             issues: [], plan_id: "", expected_plan_id: "", plan_valid: true, backups_kept: [], rolled_back_count: 0,
         }
         rollback_journal(mut r2, [
-            AppliedOp { action_index: 0, kind: "dedupe_symlink", target: "/h/.codex/skills/demo", backup: "/h/.codex/skills/demo.chopux-bak", source: "/h/.agents/skills/demo" },
+            AppliedOp { action_index: 0, kind: "dedupe_symlink", target: "/h/.codex/skills/demo", backup: "/h/.codex/skills/demo.chopux-bak", source: "/h/.agents/skills/demo", source_digest: "", backup_id: "", backup_digest: "" },
         ])
         assert r2.rolled_back_count == 0
         assert r2.backups_kept.len() == 1
@@ -1024,6 +1028,7 @@ test "sync invalidates plan when source changes or copy becomes symlink" {
         let stale_src = sync_plan(SyncOptions {
             home: "/h", hub: "", targets: "", sources: [],
             expected_plan_id: dry.plan_id.clone(), keep_backups: false,
+            max_files: MAX_FILES,
         }, "dedupe", true)
         assert !stale_src.plan_valid
         assert stale_src.dry_run
@@ -1036,6 +1041,7 @@ test "sync invalidates plan when source changes or copy becomes symlink" {
         let stale_link = sync_plan(SyncOptions {
             home: "/h", hub: "", targets: "", sources: [],
             expected_plan_id: dry.plan_id.clone(), keep_backups: false,
+            max_files: MAX_FILES,
         }, "dedupe", true)
         assert !stale_link.plan_valid
         assert stale_link.applied_count == 0
@@ -1100,11 +1106,13 @@ fn run_tempdir_sync_doctor(base: str) -> bool needs { std.sys.Fs } fails { std.s
     let dry = sync_plan(SyncOptions {
         home: base.clone(), hub: "", targets: "", sources: [],
         expected_plan_id: "", keep_backups: true,
+        max_files: MAX_FILES,
     }, "dedupe", false)
     if dry.planned_count != 1 || !is_hex64(dry.plan_id) { return false }
     let applied = sync_plan(SyncOptions {
         home: base.clone(), hub: "", targets: "", sources: [],
         expected_plan_id: dry.plan_id, keep_backups: true,
+        max_files: MAX_FILES,
     }, "dedupe", true)
     if applied.applied_count != 1 || applied.errors_count != 0 || applied.backups_kept.len() != 1 { return false }
     if std.sys.Fs.lstat(c_dir)?.kind != std.sys.FileKind.Symlink { return false }
@@ -1165,6 +1173,7 @@ test "plan_id is order invariant and sensitive to effective options" {
         let p_keep = sync_plan(SyncOptions {
             home: "/h", hub: "", targets: "codex,antigravity", sources: [r_a, r_c],
             expected_plan_id: "", keep_backups: true,
+            max_files: MAX_FILES,
         }, "sync", false)
         assert p_keep.plan_id != p_order1.plan_id
     }
@@ -1182,6 +1191,7 @@ test "sync invalidates plan on new skill or new agent root" {
         let stale_root = sync_plan(SyncOptions {
             home: "/h", hub: "", targets: "", sources: [],
             expected_plan_id: dry.plan_id.clone(), keep_backups: false,
+            max_files: MAX_FILES,
         }, "sync", true)
         assert !stale_root.plan_valid
         assert stale_root.applied_count == 0
@@ -1192,6 +1202,7 @@ test "sync invalidates plan on new skill or new agent root" {
         let stale_agent = sync_plan(SyncOptions {
             home: "/h", hub: "", targets: "", sources: [],
             expected_plan_id: dry.plan_id, keep_backups: false,
+            max_files: MAX_FILES,
         }, "sync", true)
         assert !stale_agent.plan_valid
         assert stale_agent.applied_count == 0
@@ -1229,7 +1240,8 @@ test "execute_sync_ops rolls back first when second of three fails and leaves th
             PlannedOp { action_index: 1, kind: "link_skill", target: tgt2.clone(), source: src.clone(), source_digest: src_digest.clone(), target_digest: "" },
             PlannedOp { action_index: 2, kind: "link_skill", target: tgt3.clone(), source: src, source_digest: src_digest, target_digest: "" },
         ]
-        execute_sync_ops(mut r, ops, false)
+        let allowed: Vec<str> = ["/h/.codex/skills", "/h/.gemini/skills", "/h/.claude/skills"]
+        execute_sync_ops(mut r, ops, false, allowed)
         assert r.applied_count == 0
         assert r.rolled_back_count == 1
         assert r.errors_count == 1
@@ -1304,6 +1316,7 @@ test "sync invalidates plan when source changes or target becomes symlink" {
         let stale_src = sync_plan(SyncOptions {
             home: "/h", hub: "", targets: "", sources: [],
             expected_plan_id: dry.plan_id.clone(), keep_backups: false,
+            max_files: MAX_FILES,
         }, "dedupe", true)
         assert !stale_src.plan_valid
         assert stale_src.dry_run
@@ -1317,6 +1330,7 @@ test "sync invalidates plan when source changes or target becomes symlink" {
         let stale_sym = sync_plan(SyncOptions {
             home: "/h", hub: "", targets: "", sources: [],
             expected_plan_id: dry.plan_id, keep_backups: false,
+            max_files: MAX_FILES,
         }, "dedupe", true)
         assert !stale_sym.plan_valid
         assert stale_sym.applied_count == 0
@@ -1370,5 +1384,218 @@ test "MCP apply_sync supports keep_backups and preserves backups" {
         assert applied.contains("demo.chopux-bak")
         assert entry_exists_nofollow("/h/.codex/skills/demo.chopux-bak")
         assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.agents/skills/demo"
+    }
+}
+
+test "targets restrict dedupe and sync writes strictly and reject empty filters" {
+    provide { std.sys.MemFs } {
+        seed_skill("/h/.agents/skills", "same")?
+        seed_skill("/h/.claude/skills", "same")?
+        std.sys.Fs.make_dir_all("/h/.codex/skills")?
+        // Case 1: global & claude identical, codex empty
+        let s_dry = sync_plan(sync_options("/h", "", "codex", []), "sync", false)
+        assert s_dry.plan_valid
+        assert s_dry.planned_count == 1
+        assert s_dry.actions[0].kind == "link_skill"
+        assert s_dry.actions[0].target == "/h/.codex/skills/demo"
+        let s_app = apply_with_plan("/h", "", "codex", "sync")
+        assert s_app.applied_count == 1
+        assert std.sys.Fs.lstat("/h/.codex/skills/demo")?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.lstat("/h/.claude/skills/demo")?.kind == std.sys.FileKind.Dir
+        assert !entry_exists_nofollow("/h/.claude/skills/demo.chopux-bak")
+        // Reset codex empty and test dedupe --targets codex
+        std.sys.Fs.remove("/h/.codex/skills/demo")?
+        let d_empty = sync_plan(sync_options("/h", "", "codex", []), "dedupe", false)
+        assert d_empty.plan_valid
+        assert d_empty.planned_count == 0
+        assert d_empty.applied_count == 0
+        // Case 2: codex also holds identical copy -> only codex is deduped, claude untouched
+        seed_skill("/h/.codex/skills", "same")?
+        let d_codex = sync_plan(sync_options("/h", "", "codex", []), "dedupe", false)
+        assert d_codex.plan_valid
+        assert d_codex.planned_count == 1
+        assert d_codex.actions[0].kind == "dedupe_symlink"
+        assert d_codex.actions[0].target == "/h/.codex/skills/demo"
+        let d_app = apply_with_plan("/h", "", "codex", "dedupe")
+        assert d_app.applied_count == 1
+        assert std.sys.Fs.lstat("/h/.codex/skills/demo")?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.lstat("/h/.claude/skills/demo")?.kind == std.sys.FileKind.Dir
+        assert !entry_exists_nofollow("/h/.claude/skills/demo.chopux-bak")
+        // Sibling prefix path is NEVER authorized (no substring matching)
+        assert !is_descendant_of("/h/.codex/skills-extra/demo", "/h/.codex/skills")
+        assert !is_descendant_of("/h/.codex/skills", "/h/.codex/skills")
+        assert is_descendant_of("/h/.codex/skills/demo", "/h/.codex/skills")
+        // Known but uninstalled target -> valid no-op
+        let uninstalled = sync_plan(sync_options("/h", "", "windsurf", []), "sync", false)
+        assert uninstalled.plan_valid
+        assert uninstalled.planned_count == 0
+        assert uninstalled.errors_count == 0
+        // Empty after trimming -> rejected
+        let empty_filter = sync_plan(sync_options("/h", "", " , , ", []), "sync", false)
+        assert !empty_filter.plan_valid
+        assert empty_filter.errors_count == 1
+        assert empty_filter.issues[0].kind == "invalid_targets"
+    }
+}
+
+test "MCP plan_sync and apply_sync enforce targets scope and max_files symmetry" {
+    provide { std.sys.MemFs } {
+        seed_skill("/h/.agents/skills", "same")?
+        seed_skill("/h/.claude/skills", "same")?
+        std.sys.Fs.make_dir_all("/h/.codex/skills")?
+        // Reject empty normalized targets
+        let bad_t = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"plan_sync\",\"arguments\":{\"mode\":\"sync\",\"targets\":\" , \"}}}", .Some("/h"), .Some("."))
+        assert bad_t.contains("\"isError\":true")
+        // Reject invalid max_files
+        let bad_m = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"plan_sync\",\"arguments\":{\"mode\":\"sync\",\"max_files\":0}}}", .Some("/h"), .Some("."))
+        assert bad_m.contains("\"isError\":true")
+        // Verify dedupe --targets codex has no actions when only global+claude exist
+        let d_plan = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"plan_sync\",\"arguments\":{\"mode\":\"dedupe\",\"targets\":\"codex\"}}}", .Some("/h"), .Some("."))
+        assert d_plan.contains("\"isError\":false")
+        assert d_plan.contains("\"planned_count\":0")
+        // Put identical copy in codex -> plan_sync/apply_sync dedupe ONLY codex
+        seed_skill("/h/.codex/skills", "same")?
+        let p_resp = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"plan_sync\",\"arguments\":{\"mode\":\"dedupe\",\"targets\":\"codex\",\"max_files\":5000}}}", .Some("/h"), .Some("."))
+        assert p_resp.contains("\"isError\":false")
+        assert p_resp.contains("\"planned_count\":1")
+        assert p_resp.contains("/h/.codex/skills/demo")
+        assert !p_resp.contains("\"target\":\"/h/.claude/skills/demo\"")
+        let parsed = std.json.Value.parse(p_resp)?
+        let sc = jfield(jfield(parsed, "result") ?? parsed, "structuredContent")
+        let pid = jstring(sc, "plan_id", "")
+        // Changing max_files in apply_sync must fail as plan_stale
+        let stale_m = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"targets\":\"codex\",\"max_files\":6000,\"confirm\":true,\"plan_id\":\"$pid\"}}}", .Some("/h"), .Some("."))
+        assert stale_m.contains("\"isError\":true")
+        assert stale_m.contains("plan_stale")
+        // Applying with matching max_files succeeds and keeps claude physical
+        let ok_app = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"targets\":\"codex\",\"max_files\":5000,\"confirm\":true,\"plan_id\":\"$pid\"}}}", .Some("/h"), .Some("."))
+        assert ok_app.contains("\"isError\":false")
+        assert ok_app.contains("\"applied_count\":1")
+        assert std.sys.Fs.lstat("/h/.codex/skills/demo")?.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.lstat("/h/.claude/skills/demo")?.kind == std.sys.FileKind.Dir
+        // max_files: 1 must fail in plan_sync with isError: true and max_files
+        let trunc = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"plan_sync\",\"arguments\":{\"mode\":\"sync\",\"max_files\":1}}}", .Some("/h"), .Some("."))
+        assert trunc.contains("\"isError\":true")
+        assert trunc.contains("\"plan_valid\":false")
+        assert trunc.contains("max_files")
+        // tools/list must advertise max_files in both plan_sync and apply_sync
+        let tools = mcp_tools()
+        assert tools.contains("\"max_files\"")
+    }
+}
+
+test "sync enforces effective max_files limit and binds it to plan_id" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.agents/skills/one")?
+        std.sys.Fs.make_dir_all("/h/.agents/skills/two")?
+        std.sys.write_text("/h/.agents/skills/one/SKILL.md", "---\nname: one\n---\na\n")?
+        std.sys.write_text("/h/.agents/skills/two/SKILL.md", "---\nname: two\n---\nb\n")?
+        let low_sync = sync_plan(SyncOptions {
+            home: "/h", hub: "", targets: "", sources: [],
+            expected_plan_id: "", keep_backups: false, max_files: 1,
+        }, "sync", false)
+        assert !low_sync.plan_valid
+        assert low_sync.applied_count == 0
+        assert low_sync.issues[0].kind == "max_files"
+        let low_dedupe = sync_plan(SyncOptions {
+            home: "/h", hub: "", targets: "", sources: [],
+            expected_plan_id: "", keep_backups: false, max_files: 1,
+        }, "dedupe", false)
+        assert !low_dedupe.plan_valid
+        assert low_dedupe.applied_count == 0
+        assert low_dedupe.issues[0].kind == "max_files"
+        std.sys.write_text("/low-plan.json", std.json.encode(low_sync))?
+        assert load_plan_file("/low-plan.json") is .None
+        let full_plan = sync_plan(SyncOptions {
+            home: "/h", hub: "", targets: "", sources: [],
+            expected_plan_id: "", keep_backups: false, max_files: 5000,
+        }, "sync", false)
+        assert full_plan.plan_valid
+        assert full_plan.plan_id != low_sync.plan_id
+        let mismatch = sync_plan(SyncOptions {
+            home: "/h", hub: "", targets: "", sources: [],
+            expected_plan_id: full_plan.plan_id, keep_backups: false, max_files: 5001,
+        }, "sync", true)
+        assert !mismatch.plan_valid
+        assert mismatch.applied_count == 0
+        assert mismatch.issues[0].kind == "plan_stale"
+    }
+}
+
+fn empty_sync_report() -> SyncReport {
+    SyncReport {
+        schema_version: 1, engine: "${APP_ENGINE}-${APP_VERSION}", mode: "dedupe",
+        dry_run: false, hub: "/h/.agents/skills", targets: [],
+        planned_count: 1, applied_count: 1, skipped_count: 0, errors_count: 0,
+        actions: [], issues: [], plan_id: "", expected_plan_id: "", plan_valid: true,
+        backups_kept: [], rolled_back_count: 0,
+    }
+}
+
+test "cleanup_backups verifies link source and backup before deletion and restore keeps occupied target" {
+    provide { std.sys.MemFs } {
+        // Happy path
+        seed_pair()?
+        let src = "/h/.agents/skills/demo"
+        let tgt = "/h/.codex/skills/demo"
+        let bak = "/h/.codex/skills/demo.chopux-bak"
+        let src_d = tree_digest(src)
+        std.sys.Fs.rename(tgt, bak)?
+        let bak_id = file_identity(std.sys.Fs.lstat(bak)?, bak)
+        let bak_d = tree_digest(bak)
+        std.sys.Fs.symlink(src, tgt)?
+        let op = AppliedOp { action_index: 0, kind: "dedupe_symlink", target: tgt.clone(), backup: bak.clone(), source: src.clone(), source_digest: src_d.clone(), backup_id: bak_id.clone(), backup_digest: bak_d.clone() }
+        let r_ok = empty_sync_report()
+        cleanup_backups(mut r_ok, [op], false)
+        assert r_ok.errors_count == 0
+        assert r_ok.backups_kept.is_empty()
+        assert !entry_exists_nofollow(bak)
+
+        // Swapped symlink -> backup kept
+        seed_skill("/h/.codex/skills", "same")?
+        std.sys.Fs.rename(tgt, bak)?
+        let bak_id2 = file_identity(std.sys.Fs.lstat(bak)?, bak)
+        let op2 = AppliedOp { action_index: 0, kind: "dedupe_symlink", target: tgt.clone(), backup: bak.clone(), source: src.clone(), source_digest: src_d.clone(), backup_id: bak_id2.clone(), backup_digest: bak_d.clone() }
+        std.sys.Fs.symlink("/elsewhere", tgt)?
+        let r_swap = empty_sync_report()
+        cleanup_backups(mut r_swap, [op2.clone()], false)
+        assert r_swap.errors_count == 1
+        assert r_swap.issues[0].kind == "backup_cleanup"
+        assert r_swap.backups_kept.len() == 1
+        assert entry_exists_nofollow(bak)
+        assert sync_text(r_swap)?.contains("limpieza_pendiente: 1")
+
+        // Source modified/missing -> backup kept
+        std.sys.Fs.remove(tgt)?
+        std.sys.Fs.symlink(src, tgt)?
+        std.sys.write_text("$src/SKILL.md", "edited-source")?
+        let r_src = empty_sync_report()
+        cleanup_backups(mut r_src, [op2.clone()], false)
+        assert r_src.errors_count == 1
+        assert r_src.backups_kept.len() == 1
+        assert entry_exists_nofollow(bak)
+
+        // Backup edited -> backup kept
+        std.sys.write_text("$src/SKILL.md", "same")?
+        std.sys.write_text("$bak/SKILL.md", "edited-backup")?
+        let r_bak = empty_sync_report()
+        cleanup_backups(mut r_bak, [op2], false)
+        assert r_bak.errors_count == 1
+        assert r_bak.backups_kept.len() == 1
+        assert entry_exists_nofollow(bak)
+
+        // Target reoccupied on restore -> keeps both target and backup
+        std.sys.Fs.remove(tgt)?
+        std.sys.write_text(tgt, "external-new-file")?
+        std.sys.write_text("$bak/SKILL.md", "same")?
+        let r_occ = empty_sync_report()
+        let occ_op = AppliedOp { action_index: 0, kind: "dedupe_symlink", target: tgt.clone(), backup: bak.clone(), source: src, source_digest: src_d, backup_id: bak_id2, backup_digest: bak_d }
+        let restored = restore_backup_if_vacant(mut r_occ, occ_op)
+        assert !restored
+        assert r_occ.errors_count == 1
+        assert r_occ.issues[0].kind == "rollback_failed"
+        assert r_occ.backups_kept.len() == 1
+        assert std.sys.Fs.read_text(tgt)? == "external-new-file"
+        assert entry_exists_nofollow(bak)
     }
 }

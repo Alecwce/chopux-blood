@@ -91,24 +91,48 @@ fn mcp_diff_tool(args: Option<std.json.Value>, home: Option<str>, cwd: Option<st
     mcp_tool_result(std.json.encode(report), false)
 }
 
+fn parse_mcp_max_files(args: Option<std.json.Value>) -> (u64, str) {
+    if jfield_opt(args, "max_files") is .Some(node) {
+        if std.json.Value.as_u64(node) is .Some(v) {
+            if v >= 1 { return (v, "") }
+        }
+        return (0u64, "'max_files' debe ser un entero positivo (>= 1)")
+    }
+    (MAX_FILES, "")
+}
+
 fn mcp_doctor_tool(args: Option<std.json.Value>, home: Option<str>, cwd: Option<str>) -> str needs { std.sys.Fs } {
     let sources = mcp_sources(args, home, cwd)
     let hub = jstring(args, "hub", "")
     let targets = jstring(args, "targets", "")
     let cache = jstring(args, "cache", "")
-    let max_files = if jfield_opt(args, "max_files") is .Some(node) {
-        std.json.Value.as_u64(node) ?? MAX_FILES
-    } else {
-        MAX_FILES
-    }
+    let mf = parse_mcp_max_files(args)
+    if !mf.1.is_empty() { return mcp_tool_error(mf.1) }
     let home_present = home is .Some(h) && !h.is_empty()
-    let report = doctor_scan(sources.0, sources.1, cache, hub, targets, home_present, max_files)
+    let report = doctor_scan(sources.0, sources.1, cache, hub, targets, home_present, mf.0)
     mcp_tool_result(std.json.encode(report), false)
 }
 
 fn mcp_sync_tool(args: Option<std.json.Value>, home: Option<str>, apply: bool) -> str needs { std.sys.Fs } {
     let mode = jstring(args, "mode", "sync")
     if mode != "sync" && mode != "dedupe" { return mcp_tool_error("'mode' debe ser 'sync' o 'dedupe'") }
+    let mf = parse_mcp_max_files(args)
+    if !mf.1.is_empty() { return mcp_tool_error(mf.1) }
+    let targets = ""
+    if jfield_opt(args, "targets") is .Some(node) {
+        if std.json.Value.as_str(node) is .Some(s) {
+            let valid_count = 0u64
+            for raw_t in s.split(",") {
+                if !raw_t.trim().is_empty() { valid_count += 1 }
+            }
+            if valid_count == 0 {
+                return mcp_tool_error("'targets' no puede quedar vacío tras normalizarlo")
+            }
+            targets = s.clone()
+        } else {
+            return mcp_tool_error("'targets' debe ser una cadena de texto")
+        }
+    }
     let plan_id = jstring(args, "plan_id", "")
     if apply {
         if !jbool(args, "confirm", false) {
@@ -127,21 +151,22 @@ fn mcp_sync_tool(args: Option<std.json.Value>, home: Option<str>, apply: bool) -
     let options = SyncOptions {
         home: base_home,
         hub: jstring(args, "hub", ""),
-        targets: jstring(args, "targets", ""),
+        targets: targets,
         sources: roots,
         expected_plan_id: if apply { plan_id } else { "" },
         keep_backups: jbool(args, "keep_backups", false),
+        max_files: mf.0,
     }
     let plan = sync_plan(options, mode, apply)
-    mcp_tool_result(std.json.encode(plan), apply && (!plan.plan_valid || plan.errors_count > 0))
+    mcp_tool_result(std.json.encode(plan), !plan.plan_valid || plan.errors_count > 0)
 }
 
 fn mcp_tools() -> str {
     let scan_schema = "{\"type\":\"object\",\"properties\":{\"auto\":{\"type\":\"boolean\",\"default\":true},\"local\":{\"type\":\"boolean\",\"default\":true},\"include_skills\":{\"type\":\"boolean\",\"default\":true},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"additionalProperties\":false}"
     let doctor_schema = "{\"type\":\"object\",\"properties\":{\"auto\":{\"type\":\"boolean\",\"default\":true},\"local\":{\"type\":\"boolean\",\"default\":true},\"hub\":{\"type\":\"string\"},\"targets\":{\"type\":\"string\"},\"cache\":{\"type\":\"string\"},\"max_files\":{\"type\":\"integer\",\"minimum\":1},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"additionalProperties\":false}"
     let diff_schema = "{\"type\":\"object\",\"properties\":{\"snapshot\":{\"type\":\"string\"},\"auto\":{\"type\":\"boolean\",\"default\":true},\"local\":{\"type\":\"boolean\",\"default\":true},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"snapshot\"],\"additionalProperties\":false}"
-    let sync_schema = "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"sync\",\"dedupe\"],\"default\":\"sync\"},\"hub\":{\"type\":\"string\"},\"targets\":{\"type\":\"string\"},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"keep_backups\":{\"type\":\"boolean\",\"default\":false}},\"additionalProperties\":false}"
-    let apply_schema = "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"sync\",\"dedupe\"],\"default\":\"sync\"},\"hub\":{\"type\":\"string\"},\"targets\":{\"type\":\"string\"},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"plan_id\":{\"type\":\"string\"},\"confirm\":{\"type\":\"boolean\"},\"keep_backups\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"confirm\",\"plan_id\"],\"additionalProperties\":false}"
+    let sync_schema = "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"sync\",\"dedupe\"],\"default\":\"sync\"},\"hub\":{\"type\":\"string\"},\"targets\":{\"type\":\"string\"},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"keep_backups\":{\"type\":\"boolean\",\"default\":false},\"max_files\":{\"type\":\"integer\",\"minimum\":1}},\"additionalProperties\":false}"
+    let apply_schema = "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"sync\",\"dedupe\"],\"default\":\"sync\"},\"hub\":{\"type\":\"string\"},\"targets\":{\"type\":\"string\"},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"plan_id\":{\"type\":\"string\"},\"confirm\":{\"type\":\"boolean\"},\"keep_backups\":{\"type\":\"boolean\",\"default\":false},\"max_files\":{\"type\":\"integer\",\"minimum\":1}},\"required\":[\"confirm\",\"plan_id\"],\"additionalProperties\":false}"
     let out = "["
     out.push("{\"name\":\"scan_skills\",\"description\":\"Audita skills, reglas y subagentes de agentes IA; devuelve un ScanReport (solo lectura, schema_version 1).\",\"inputSchema\":$scan_schema},")
     out.push("{\"name\":\"doctor\",\"description\":\"Ejecuta diagnóstico integral de solo lectura (duplicados, divergencias, enlaces rotos, metadatos, invocation_mode, permisos y skills compartidas).\",\"inputSchema\":$doctor_schema},")
