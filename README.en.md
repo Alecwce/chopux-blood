@@ -11,8 +11,6 @@ Ultra-fast AI agent *skill*, rule, and subagent auditor, diagnostics tool (`doct
 
 Author: **Alex II Lazo** (`@Alecwce`) · **Ryukami Labs** · **MIT** License.
 
-> **Branch notice:** the official package version in `package.blood` remains **`0.7.0`**. Branch `feat/v0.8.0-doctor` introduces plan-bound sync integrity, `chopux-blood doctor`, shell completions, CI workflow, and bilingual documentation.
-
 ---
 
 ## Key Features
@@ -44,6 +42,11 @@ Author: **Alex II Lazo** (`@Alecwce`) · **Ryukami Labs** · **MIT** License.
 
 ---
 
+## Requirements
+
+- **Prebuilt binary (`.deb` / `.tar.gz`):** Linux `x86_64`, `libc6 >= 2.34`.
+- **Build from source:** `Blood 0.0.25` (pre-alpha), `Clang 16+`, and `LLD`.
+
 ## Installation (Linux `x86_64`)
 
 ### Build from source (`blood 0.0.25` + Clang/LLD)
@@ -69,7 +72,7 @@ CHOPUX_BLOOD_NO_DESKTOP=1 ./packaging/install.sh
 ### Debian / Ubuntu / Linux Mint (`.deb`)
 
 ```bash
-sudo dpkg -i chopux-blood_0.7.0_amd64.deb
+sudo dpkg -i chopux-blood_0.8.0_amd64.deb
 ```
 
 Declares `Depends: libc6 (>= 2.34)` (auto-detected from the ELF via `objdump -T`). Installs the binary, `.desktop` launcher, SVG icon, JSON schemas, documentation, and bash/zsh/fish completions.

@@ -11,8 +11,6 @@ Auditor, diagnosticador (`doctor`), sincronizador seguro con `plan_id`, servidor
 
 Autor: **Alex II Lazo** (`@Alecwce`) · **Ryukami Labs** · Licencia **MIT**.
 
-> **Nota de rama:** la versión oficial declarada en `package.blood` sigue siendo **`0.7.0`** mientras las mejoras de integridad, `chopux-blood doctor`, esquemas y DX viven en la rama `feat/v0.8.0-doctor`.
-
 ---
 
 ## Características principales
@@ -41,6 +39,11 @@ Autor: **Alex II Lazo** (`@Alecwce`) · **Ryukami Labs** · Licencia **MIT**.
 
 ---
 
+## Requisitos
+
+- **Binario precompilado (`.deb` / `.tar.gz`):** Linux `x86_64`, `libc6 >= 2.34`.
+- **Compilación desde código:** `Blood 0.0.25` (pre-alfa), `Clang 16+` y `LLD`.
+
 ## Instalación (Linux `x86_64`)
 
 ### Opción 1 — Script portable (sin `sudo`, verifica SHA-256)
@@ -54,7 +57,7 @@ Para instalar solo el binario sin la entrada `.desktop`, usa `--no-desktop` o `C
 ### Opción 2 — Paquete `.deb` (Ubuntu / Debian / Linux Mint)
 
 ```bash
-sudo dpkg -i chopux-blood_0.7.0_amd64.deb
+sudo dpkg -i chopux-blood_0.8.0_amd64.deb
 ```
 
 El script `packaging/build-deb.sh` detecta automáticamente la versión mínima real de `GLIBC` requerida por el binario compilado (`libc6 (>= 2.34)` en `x86_64` actual) e incluye autocompletados `bash`, `zsh` y `fish`.
@@ -144,7 +147,7 @@ En MCP: llama siempre `plan_sync` primero, revisa `structuredContent.plan_id`, y
 
 ```text
 chopux-blood/
-├── package.blood       # Manifiesto v0.7.0 · caps: [.Fs, .Stdio, .Env, .Tty]
+├── package.blood       # Manifiesto v0.8.0 · caps: [.Fs, .Stdio, .Env, .Tty]
 ├── main.blood          # CLI, validación de flags, doctor/sync/mcp y exit codes
 ├── discovery.blood     # Catálogo de 8 familias globales + local y clasificación IoKind
 ├── metadata.blood      # Parser YAML/.mdc, openai.yaml y validador de metadatos

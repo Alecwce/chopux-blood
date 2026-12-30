@@ -13,7 +13,7 @@ if ! grep -q "^const APP_VERSION: str = \"${PKG_VERSION}\"" "${ROOT_DIR}/report.
   exit 1
 fi
 PKG_ARCH="amd64"
-MAINTAINER="Alex II Lazo <alexlazoas23@gmail.com>"
+MAINTAINER="${CHOPUX_MAINTAINER:-Alex II Lazo <194324593+Alecwce@users.noreply.github.com>}"
 BIN_SRC="${ROOT_DIR}/target/chopux-blood"
 DIST_DIR="${ROOT_DIR}/dist"
 STAGE_DEB="${DIST_DIR}/${PKG_NAME}_${PKG_VERSION}_${PKG_ARCH}"
