@@ -91,11 +91,35 @@ fn mcp_diff_tool(args: Option<std.json.Value>, home: Option<str>, cwd: Option<st
     mcp_tool_result(std.json.encode(report), false)
 }
 
+fn mcp_doctor_tool(args: Option<std.json.Value>, home: Option<str>, cwd: Option<str>) -> str needs { std.sys.Fs } {
+    let sources = mcp_sources(args, home, cwd)
+    let hub = jstring(args, "hub", "")
+    let targets = jstring(args, "targets", "")
+    let cache = jstring(args, "cache", "")
+    let max_files = if jfield_opt(args, "max_files") is .Some(node) {
+        std.json.Value.as_u64(node) ?? MAX_FILES
+    } else {
+        MAX_FILES
+    }
+    let home_present = home is .Some(h) && !h.is_empty()
+    let report = doctor_scan(sources.0, sources.1, cache, hub, targets, home_present, max_files)
+    mcp_tool_result(std.json.encode(report), false)
+}
+
 fn mcp_sync_tool(args: Option<std.json.Value>, home: Option<str>, apply: bool) -> str needs { std.sys.Fs } {
     let mode = jstring(args, "mode", "sync")
     if mode != "sync" && mode != "dedupe" { return mcp_tool_error("'mode' debe ser 'sync' o 'dedupe'") }
-    if apply && !jbool(args, "confirm", false) {
-        return mcp_tool_error("apply_sync requiere confirm=true explícito; usa plan_sync para revisar el plan primero")
+    let plan_id = jstring(args, "plan_id", "")
+    if apply {
+        if !jbool(args, "confirm", false) {
+            return mcp_tool_error("apply_sync requiere confirm=true explícito; ejecuta plan_sync primero para revisar el plan")
+        }
+        if plan_id.is_empty() {
+            return mcp_tool_error("apply_sync requiere 'plan_id' obtenido de plan_sync; revisa el plan antes de aplicar")
+        }
+        if !is_hex64(plan_id) {
+            return mcp_tool_error("'plan_id' inválido (se espera SHA-256 hexadecimal de 64 caracteres)")
+        }
     }
     let roots = Vec.new<DiscoveredRoot>()
     for path in jstrings(args, "roots") { roots.push(explicit_root(path)) }
@@ -105,21 +129,25 @@ fn mcp_sync_tool(args: Option<std.json.Value>, home: Option<str>, apply: bool) -
         hub: jstring(args, "hub", ""),
         targets: jstring(args, "targets", ""),
         sources: roots,
+        expected_plan_id: if apply { plan_id } else { "" },
+        keep_backups: jbool(args, "keep_backups", false),
     }
     let plan = sync_plan(options, mode, apply)
-    mcp_tool_result(std.json.encode(plan), apply && plan.errors_count > 0)
+    mcp_tool_result(std.json.encode(plan), apply && (!plan.plan_valid || plan.errors_count > 0))
 }
 
 fn mcp_tools() -> str {
     let scan_schema = "{\"type\":\"object\",\"properties\":{\"auto\":{\"type\":\"boolean\",\"default\":true},\"local\":{\"type\":\"boolean\",\"default\":true},\"include_skills\":{\"type\":\"boolean\",\"default\":true},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"additionalProperties\":false}"
+    let doctor_schema = "{\"type\":\"object\",\"properties\":{\"auto\":{\"type\":\"boolean\",\"default\":true},\"local\":{\"type\":\"boolean\",\"default\":true},\"hub\":{\"type\":\"string\"},\"targets\":{\"type\":\"string\"},\"cache\":{\"type\":\"string\"},\"max_files\":{\"type\":\"integer\",\"minimum\":1},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"additionalProperties\":false}"
     let diff_schema = "{\"type\":\"object\",\"properties\":{\"snapshot\":{\"type\":\"string\"},\"auto\":{\"type\":\"boolean\",\"default\":true},\"local\":{\"type\":\"boolean\",\"default\":true},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"snapshot\"],\"additionalProperties\":false}"
-    let sync_schema = "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"sync\",\"dedupe\"],\"default\":\"sync\"},\"hub\":{\"type\":\"string\"},\"targets\":{\"type\":\"string\"},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"additionalProperties\":false}"
-    let apply_schema = "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"sync\",\"dedupe\"],\"default\":\"sync\"},\"hub\":{\"type\":\"string\"},\"targets\":{\"type\":\"string\"},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"confirm\":{\"type\":\"boolean\"}},\"required\":[\"confirm\"],\"additionalProperties\":false}"
+    let sync_schema = "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"sync\",\"dedupe\"],\"default\":\"sync\"},\"hub\":{\"type\":\"string\"},\"targets\":{\"type\":\"string\"},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"keep_backups\":{\"type\":\"boolean\",\"default\":false}},\"additionalProperties\":false}"
+    let apply_schema = "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"sync\",\"dedupe\"],\"default\":\"sync\"},\"hub\":{\"type\":\"string\"},\"targets\":{\"type\":\"string\"},\"roots\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"plan_id\":{\"type\":\"string\"},\"confirm\":{\"type\":\"boolean\"},\"keep_backups\":{\"type\":\"boolean\",\"default\":false}},\"required\":[\"confirm\",\"plan_id\"],\"additionalProperties\":false}"
     let out = "["
     out.push("{\"name\":\"scan_skills\",\"description\":\"Audita skills, reglas y subagentes de agentes IA; devuelve un ScanReport (solo lectura, schema_version 1).\",\"inputSchema\":$scan_schema},")
+    out.push("{\"name\":\"doctor\",\"description\":\"Ejecuta diagnóstico integral de solo lectura (duplicados, divergencias, enlaces rotos, metadatos, invocation_mode, permisos y skills compartidas).\",\"inputSchema\":$doctor_schema},")
     out.push("{\"name\":\"diff_snapshot\",\"description\":\"Compara el estado actual contra un snapshot JSON guardado (solo lectura).\",\"inputSchema\":$diff_schema},")
-    out.push("{\"name\":\"plan_sync\",\"description\":\"Simula --dedupe/--sync sin aplicar cambios y devuelve el SyncReport accionable (solo lectura).\",\"inputSchema\":$sync_schema},")
-    out.push("{\"name\":\"apply_sync\",\"description\":\"Aplica un plan --dedupe/--sync verificado por SHA-256. Exige confirm=true explícito.\",\"inputSchema\":$apply_schema}")
+    out.push("{\"name\":\"plan_sync\",\"description\":\"Simula --dedupe/--sync sin aplicar cambios y devuelve el SyncReport con plan_id SHA-256 (solo lectura).\",\"inputSchema\":$sync_schema},")
+    out.push("{\"name\":\"apply_sync\",\"description\":\"Aplica exactamente el plan revisado en plan_sync validando plan_id SHA-256 y vigencia del filesystem. Exige confirm=true y plan_id.\",\"inputSchema\":$apply_schema}")
     out.push("]")
     out
 }
@@ -129,6 +157,7 @@ fn mcp_call_tool(params: Option<std.json.Value>, home: Option<str>, cwd: Option<
     if name.is_empty() { return mcp_tool_error("Falta 'name' en tools/call") }
     let args = jfield_opt(params, "arguments")
     if name == "scan_skills" { return mcp_scan_tool(args, home, cwd) }
+    if name == "doctor" { return mcp_doctor_tool(args, home, cwd) }
     if name == "diff_snapshot" { return mcp_diff_tool(args, home, cwd) }
     if name == "plan_sync" { return mcp_sync_tool(args, home, false) }
     if name == "apply_sync" { return mcp_sync_tool(args, home, true) }
@@ -151,16 +180,17 @@ fn mcp_handle_line(line: str, home: Option<str>, cwd: Option<str>) -> str needs 
     if parsed is .None { return "" }
     let request = if parsed is .Some(node) { node } else { return "" }
     let id = jfield(request, "id")
-    let has_id = id is .Some(i) && !std.json.Value.is_null(i)
+    let id_present = id is .Some(_)
+    let id_is_null = id is .Some(i) && std.json.Value.is_null(i)
     let id_json = if id is .Some(value) { std.json.Value.encode(value) } else { "null" }
     let method = jstring(.Some(request.clone()), "method", "")
-    if method.is_empty() { return rpc_error(id_json, -32600, "Invalid Request") }
-    if !has_id { return "" }
+    if method.is_empty() || id_is_null { return rpc_error(id_json, -32600, "Invalid Request") }
+    if !id_present { return "" }
     let params = jfield(request, "params")
     if method == "initialize" {
         let requested = jstring(params, "protocolVersion", MCP_PROTOCOL)
         let protocol = if requested.is_empty() { MCP_PROTOCOL } else { requested }
-        let result = "{\"protocolVersion\":${std.json.encode(protocol)},\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":${std.json.encode(APP_ENGINE)},\"version\":${std.json.encode(APP_VERSION)}},\"instructions\":\"Auditor y sincronizador local de skills de agentes IA. Usa plan_sync antes de apply_sync.\"}"
+        let result = "{\"protocolVersion\":${std.json.encode(protocol)},\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":${std.json.encode(APP_ENGINE)},\"version\":${std.json.encode(APP_VERSION)}},\"instructions\":\"Auditor y sincronizador local de skills de agentes IA. Usa doctor para diagnóstico de solo lectura y plan_sync antes de apply_sync (exige plan_id y confirm=true).\"}"
         return rpc_result(id_json, result)
     }
     if method == "ping" { return rpc_result(id_json, "{}") }
@@ -172,18 +202,27 @@ fn mcp_handle_line(line: str, home: Option<str>, cwd: Option<str>) -> str needs 
     rpc_error(id_json, -32601, "Method not found")
 }
 
-fn mcp_loop(home: Option<str>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+fn mcp_dispatch_bytes(line: std.bytes.Bytes, home: Option<str>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let text = try { line.to_str()? } catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error (invalid UTF-8)\"}}\n")?
+            return
+        }
+    }
+    let response = mcp_handle_line(text, home, .Some("."))
+    if !response.is_empty() { std.sys.Stdio.write_out("$response\n")? }
+}
+
+fn mcp_loop(home: Option<str>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let chunk = std.bytes.Bytes.with_capacity(8192)
     let line = std.bytes.Bytes.new()
-    let running = true
-    while running {
+    let discarding = false
+    while true {
         chunk.clear()
         let count = std.sys.Stdio.read_in_max(mut chunk, 8192)?
         if count == 0 {
-            if line.len() > 0 {
-                let text = line.to_str()?
-                let response = mcp_handle_line(text, home, .Some("."))
-                if !response.is_empty() { std.sys.Stdio.write_out("$response\n")? }
+            if !discarding && line.len() > 0 {
+                mcp_dispatch_bytes(line, home)?
             }
             break
         }
@@ -191,14 +230,18 @@ fn mcp_loop(home: Option<str>) needs { std.sys.Stdio, std.sys.Fs } fails { std.s
         for i in 0..count {
             let b = data[i]
             if b == 10 || b == 13 {
-                if line.len() > 0 {
-                    let text = line.to_str()?
-                    let response = mcp_handle_line(text, home, .Some("."))
-                    if !response.is_empty() { std.sys.Stdio.write_out("$response\n")? }
+                if discarding {
+                    discarding = false
+                    line = std.bytes.Bytes.new()
+                } else if line.len() > 0 {
+                    mcp_dispatch_bytes(line, home)?
                     line = std.bytes.Bytes.new()
                 }
+            } else if discarding {
+                continue
             } else if line.len() >= MCP_MAX_LINE {
                 line = std.bytes.Bytes.new()
+                discarding = true
                 std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Mensaje demasiado grande\"}}\n")?
             } else {
                 line.push_byte(b)
@@ -211,7 +254,6 @@ fn mcp_run(home: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let code = 0u8
     try { mcp_loop(home)? } catch {
         std.sys.IoError { .. } => code = 1u8
-        std.Malformed { .. } => code = 1u8
     }
     code
 }

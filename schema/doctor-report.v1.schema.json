@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Alecwce/chopux-blood/blob/main/schema/doctor-report.v1.schema.json",
+  "title": "chopux-blood DoctorReport v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "engine",
+    "read_only",
+    "status",
+    "roots_scanned",
+    "skills_found",
+    "unique_names",
+    "shared_ok_count",
+    "findings_count",
+    "critical_count",
+    "warning_count",
+    "info_count",
+    "ok_count",
+    "cache_hits",
+    "cache_misses",
+    "findings"
+  ],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "engine": { "type": "string" },
+    "read_only": { "const": true },
+    "status": { "type": "string", "enum": ["healthy", "warn", "critical"] },
+    "roots_scanned": { "type": "integer", "minimum": 0 },
+    "skills_found": { "type": "integer", "minimum": 0 },
+    "unique_names": { "type": "integer", "minimum": 0 },
+    "shared_ok_count": { "type": "integer", "minimum": 0 },
+    "findings_count": { "type": "integer", "minimum": 0 },
+    "critical_count": { "type": "integer", "minimum": 0 },
+    "warning_count": { "type": "integer", "minimum": 0 },
+    "info_count": { "type": "integer", "minimum": 0 },
+    "ok_count": { "type": "integer", "minimum": 0 },
+    "cache_hits": { "type": "integer", "minimum": 0 },
+    "cache_misses": { "type": "integer", "minimum": 0 },
+    "findings": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/finding" }
+    }
+  },
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "required": [
+        "id",
+        "severity",
+        "category",
+        "title",
+        "subject",
+        "paths",
+        "agents",
+        "explanation",
+        "recommendation"
+      ],
+      "properties": {
+        "id": { "type": "string" },
+        "severity": { "type": "string", "enum": ["critical", "warning", "info", "ok"] },
+        "category": {
+          "type": "string",
+          "enum": [
+            "duplicate_skill",
+            "diverged_content",
+            "broken_link",
+            "invalid_metadata",
+            "invocation_mismatch",
+            "config_inconsistency",
+            "inaccessible_dir",
+            "shared_skill"
+          ]
+        },
+        "title": { "type": "string" },
+        "subject": { "type": "string" },
+        "paths": { "type": "array", "items": { "type": "string" } },
+        "agents": { "type": "array", "items": { "type": "string" } },
+        "explanation": { "type": "string" },
+        "recommendation": { "type": "string" }
+      }
+    }
+  }
+}

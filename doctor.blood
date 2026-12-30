@@ -1,0 +1,407 @@
+namespace chopux_blood
+
+@derive(std.Json)
+pub struct DoctorFinding {
+    id: str,
+    severity: str,
+    category: str,
+    title: str,
+    subject: str,
+    paths: Vec<str>,
+    agents: Vec<str>,
+    explanation: str,
+    recommendation: str,
+}
+
+@derive(std.Json)
+pub struct DoctorReport {
+    schema_version: u64,
+    engine: str,
+    read_only: bool,
+    status: str,
+    roots_scanned: u64,
+    skills_found: u64,
+    unique_names: u64,
+    shared_ok_count: u64,
+    findings_count: u64,
+    critical_count: u64,
+    warning_count: u64,
+    info_count: u64,
+    ok_count: u64,
+    cache_hits: u64,
+    cache_misses: u64,
+    findings: Vec<DoctorFinding>,
+}
+
+priv fn push_finding(mut r: DoctorReport, finding: DoctorFinding) {
+    if finding.severity == "critical" { r.critical_count += 1 }
+    else if finding.severity == "warning" { r.warning_count += 1 }
+    else if finding.severity == "info" { r.info_count += 1 }
+    else { r.ok_count += 1 }
+    r.findings.push(finding.clone())
+}
+
+fn check_leftover_backups(roots: Vec<DiscoveredRoot>, mut r: DoctorReport) needs { std.sys.Fs } {
+    let seen_bak = Set.new<str>()
+    for rt in roots {
+        let entries = try { std.sys.Fs.list(rt.path)? } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for entry in entries {
+            if !entry.name.ends_with(".chopux-bak") { continue }
+            let bak = std.path.join(rt.path, entry.name)
+            if !seen_bak.insert(bak.clone()) { continue }
+            push_finding(mut r, DoctorFinding {
+                id: "DR-CFG-002",
+                severity: "warning",
+                category: "config_inconsistency",
+                title: "Respaldo temporal .chopux-bak pendiente",
+                subject: entry.name.clone(),
+                paths: [bak.clone()],
+                agents: [rt.agent.clone()],
+                explanation: "Se encontró un respaldo previo de sincronización ($bak). Suele indicar una operación interrumpida o --keep-backups.",
+                recommendation: "Inspecciona el contenido del respaldo y verifica el enlace original; elimínalo solo cuando confirmes que la skill está íntegra.",
+            })
+        }
+    }
+}
+
+fn read_skill_file_ro(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let text: Option<str> = .None
+    try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind == std.sys.FileKind.File && st.len <= MAX_SKILL_BYTES {
+            let buf = std.bytes.Bytes.with_capacity(st.len)
+            while buf.len() <= MAX_SKILL_BYTES {
+                let remaining = MAX_SKILL_BYTES + 1 - buf.len()
+                if std.sys.Fs.read_some_max(fd, mut buf, remaining)? == 0 { break }
+            }
+            if buf.len() <= MAX_SKILL_BYTES {
+                text = .Some(std.bytes.Bytes.into_str(move buf)?)
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => { text = .None }
+        std.Malformed { .. } => { text = .None }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    text
+}
+
+fn check_skill_metadata(skills: Vec<SkillEntry>, mut r: DoctorReport) needs { std.sys.Fs } {
+    let seen_paths = Set.new<str>()
+    for s in skills {
+        if !seen_paths.insert(s.path.clone()) { continue }
+        if read_skill_file_ro(s.path) is .Some(raw) {
+            let fm_meta = parse_frontmatter(raw)
+            let issues = validate_metadata(raw, s.format, fm_meta)
+            for item in issues {
+                push_finding(mut r, DoctorFinding {
+                    id: "DR-META-001",
+                    severity: "warning",
+                    category: "invalid_metadata",
+                    title: "Metadatos inválidos (${item.code})",
+                    subject: s.name.clone(),
+                    paths: [s.path.clone()],
+                    agents: [s.agent.clone()],
+                    explanation: item.message.clone(),
+                    recommendation: "Corrige el frontmatter YAML o los metadatos de '${s.path}' y vuelve a ejecutar chopux-blood doctor.",
+                })
+            }
+            if s.format == "SKILL.md" {
+                if skill_dir_of(s.path) is .Some(dir) {
+                    let side = std.path.join(dir, "agents/openai.yaml")
+                    if read_skill_file_ro(side) is .Some(yaml_raw) {
+                        let yaml_issues = validate_openai_yaml(yaml_raw, fm_meta.invocation_mode, fm_meta.invocation_source)
+                        for yi in yaml_issues {
+                            let id = if yi.code == "policy_conflict" { "DR-INV-002" } else { "DR-META-002" }
+                            let cat = if yi.code == "policy_conflict" { "invocation_mismatch" } else { "invalid_metadata" }
+                            push_finding(mut r, DoctorFinding {
+                                id: id,
+                                severity: "warning",
+                                category: cat,
+                                title: "Política/YAML inválido en openai.yaml (${yi.code})",
+                                subject: s.name.clone(),
+                                paths: [side.clone(), s.path.clone()],
+                                agents: [s.agent.clone()],
+                                explanation: yi.message.clone(),
+                                recommendation: "Alinea la política entre frontmatter y '$side' o corrige la sintaxis YAML.",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_config_hints(hub: str, targets: str, home_present: bool, mut r: DoctorReport) needs { std.sys.Fs } {
+    if !home_present {
+        push_finding(mut r, DoctorFinding {
+            id: "DR-CFG-001",
+            severity: "warning",
+            category: "config_inconsistency",
+            title: "Variable HOME ausente",
+            subject: "HOME",
+            paths: [],
+            agents: [],
+            explanation: "No se encontró la variable de entorno HOME; el autodescubrimiento global de agentes no puede ejecutarse.",
+            recommendation: "Exporta HOME o pasa raíces explícitas como argumentos a chopux-blood doctor.",
+        })
+    }
+    if !hub.is_empty() {
+        let valid_hub = try {
+            let canon = std.sys.Fs.resolve(hub)?
+            std.sys.Fs.stat(canon)?.kind == std.sys.FileKind.Dir
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !valid_hub {
+            push_finding(mut r, DoctorFinding {
+                id: "DR-CFG-003",
+                severity: "warning",
+                category: "config_inconsistency",
+                title: "Directorio --hub inválido o inaccesible",
+                subject: hub.clone(),
+                paths: [hub.clone()],
+                agents: [],
+                explanation: "El hub especificado ('$hub') no existe, no es un directorio o no se puede leer.",
+                recommendation: "Verifica la ruta pasada a --hub o crea el directorio antes de usar --sync/--dedupe.",
+            })
+        }
+    }
+    if !targets.is_empty() {
+        for raw_t in targets.split(",") {
+            let t = raw_t.trim()
+            if t.is_empty() { continue }
+            if !is_known_agent(t) {
+                push_finding(mut r, DoctorFinding {
+                    id: "DR-CFG-004",
+                    severity: "warning",
+                    category: "config_inconsistency",
+                    title: "Agente de destino desconocido en --targets",
+                    subject: t.clone(),
+                    paths: [],
+                    agents: [t.clone()],
+                    explanation: "El destino '$t' no corresponde a ningún agente conocido del catálogo de Chopux Blood.",
+                    recommendation: "Usa nombres válidos: global, claude-code, cursor, codex, windsurf, amp, antigravity, opencode.",
+                })
+            }
+        }
+    }
+}
+
+fn doctor_scan(roots: Vec<DiscoveredRoot>, issues: Vec<ScanIssue>, cache: str, hub: str, targets: str, home_present: bool, max_files: u64) -> DoctorReport needs { std.sys.Fs } {
+    let scan_report = scan_readonly(roots, issues, true, cache, max_files)
+    let r = DoctorReport {
+        schema_version: 1u64,
+        engine: "${APP_ENGINE}-${APP_VERSION}",
+        read_only: true,
+        status: "healthy",
+        roots_scanned: scan_report.roots_scanned,
+        skills_found: scan_report.skills_found,
+        unique_names: scan_report.unique_names,
+        shared_ok_count: scan_report.shared_count,
+        findings_count: 0,
+        critical_count: 0,
+        warning_count: 0,
+        info_count: 0,
+        ok_count: 0,
+        cache_hits: scan_report.cache_hits,
+        cache_misses: scan_report.cache_misses,
+        findings: [],
+    }
+    check_config_hints(hub, targets, home_present, mut r)
+    check_leftover_backups(roots, mut r)
+
+    for c in scan_report.conflicts {
+        if c.drift {
+            push_finding(mut r, DoctorFinding {
+                id: "DR-DIV-001",
+                severity: "critical",
+                category: "diverged_content",
+                title: "Contenido divergente entre copias",
+                subject: c.name.clone(),
+                paths: c.paths.clone(),
+                agents: c.agents.clone(),
+                explanation: "La skill '${c.name}' tiene ${c.copies} copias físicas con ${c.unique_hashes} hashes SHA-256 distintos.",
+                recommendation: "Compara las variantes (chopux-blood --tui), conserva la versión correcta en el hub y luego ejecuta --dedupe (dry-run).",
+            })
+        } else {
+            push_finding(mut r, DoctorFinding {
+                id: "DR-DUP-001",
+                severity: "warning",
+                category: "duplicate_skill",
+                title: "Copias físicas duplicadas (idénticas)",
+                subject: c.name.clone(),
+                paths: c.paths.clone(),
+                agents: c.agents.clone(),
+                explanation: "La skill '${c.name}' tiene ${c.copies} copias físicas con contenido SKILL.md idéntico (${c.extra} extra).",
+                recommendation: "Revisa el plan con 'chopux-blood --dedupe' y unifícalas mediante enlaces simbólicos con --apply --plan-id.",
+            })
+        }
+        if c.invocation_mismatch {
+            push_finding(mut r, DoctorFinding {
+                id: "DR-INV-001",
+                severity: "critical",
+                category: "invocation_mismatch",
+                title: "Diferencia de invocation_mode entre agentes",
+                subject: c.name.clone(),
+                paths: c.paths.clone(),
+                agents: c.agents.clone(),
+                explanation: "La skill '${c.name}' combina distintos modos de invocación en distintos agentes (user-invoked vs model-invoked).",
+                recommendation: "Alinea disable-model-invocation / allow_implicit_invocation en todas las copias o comparte una única fuente.",
+            })
+        }
+    }
+
+    for dup in scan_report.content_duplicates {
+        let joined_names = std.text.join(dup.names, ", ")
+        push_finding(mut r, DoctorFinding {
+            id: "DR-DUP-002",
+            severity: "info",
+            category: "duplicate_skill",
+            title: "Contenido idéntico bajo distintos nombres",
+            subject: joined_names.clone(),
+            paths: dup.paths.clone(),
+            agents: dup.agents.clone(),
+            explanation: "Distintos archivos ($joined_names) comparten exactamente el mismo SHA-256 (${dup.content_sha256}).",
+            recommendation: "Verifica si son alias intencionales o duplicados accidentales que puedan consolidarse.",
+        })
+    }
+
+    for s in scan_report.shared {
+        push_finding(mut r, DoctorFinding {
+            id: "DR-SHR-001",
+            severity: "ok",
+            category: "shared_skill",
+            title: "Skill compartida correctamente",
+            subject: s.name.clone(),
+            paths: s.paths.clone(),
+            agents: s.agents.clone(),
+            explanation: "La skill '${s.name}' apunta a la misma identidad física en ${s.agents.len()} agentes.",
+            recommendation: "Sin acción requerida.",
+        })
+    }
+
+    for i in scan_report.issues {
+        if i.kind == "broken_link" {
+            push_finding(mut r, DoctorFinding {
+                id: "DR-LNK-001",
+                severity: "critical",
+                category: "broken_link",
+                title: "Enlace simbólico roto",
+                subject: i.path.clone(),
+                paths: [i.path.clone()],
+                agents: [],
+                explanation: "La entrada '${i.path}' es un enlace simbólico cuyo destino no existe.",
+                recommendation: "Elimina el enlace roto o restaura la carpeta/archivo de origen al que apuntaba.",
+            })
+        } else if i.kind == "permission_denied" || i.kind == "io" {
+            push_finding(mut r, DoctorFinding {
+                id: "DR-ACC-001",
+                severity: "critical",
+                category: "inaccessible_dir",
+                title: "Directorio o archivo inaccesible",
+                subject: i.path.clone(),
+                paths: [i.path.clone()],
+                agents: [],
+                explanation: "${i.detail}.",
+                recommendation: "Comprueba los permisos (chmod/chown) o que el sistema de archivos esté montado y accesible.",
+            })
+        } else if i.kind == "malformed" {
+            push_finding(mut r, DoctorFinding {
+                id: "DR-META-003",
+                severity: "critical",
+                category: "invalid_metadata",
+                title: "Archivo con UTF-8 inválido",
+                subject: i.path.clone(),
+                paths: [i.path.clone()],
+                agents: [],
+                explanation: "${i.detail}.",
+                recommendation: "Convierte el archivo a UTF-8 válido sin secuencias truncadas o binarias.",
+            })
+        } else if i.kind == "too_large" {
+            push_finding(mut r, DoctorFinding {
+                id: "DR-META-004",
+                severity: "warning",
+                category: "invalid_metadata",
+                title: "Archivo excede tamaño máximo permitido",
+                subject: i.path.clone(),
+                paths: [i.path.clone()],
+                agents: [],
+                explanation: "${i.detail}.",
+                recommendation: "Divide el contenido en archivos auxiliares dentro de references/ o reduce el tamaño de SKILL.md.",
+            })
+        } else if i.kind == "max_files" || i.kind == "max_depth" {
+            push_finding(mut r, DoctorFinding {
+                id: "DR-CFG-006",
+                severity: "warning",
+                category: "config_inconsistency",
+                title: "Cobertura parcial del escaneo (${i.kind})",
+                subject: i.path.clone(),
+                paths: [i.path.clone()],
+                agents: [],
+                explanation: "Inventario incompleto (${i.detail}): la ausencia de conflictos no garantiza que todo esté limpio.",
+                recommendation: "Repite con --max-files mayor o revisa la profundidad de directorios antes de asumir cobertura completa.",
+            })
+        } else {
+            push_finding(mut r, DoctorFinding {
+                id: "DR-CFG-005",
+                severity: "warning",
+                category: "config_inconsistency",
+                title: "Inconsistencia de configuración o escaneo (${i.kind})",
+                subject: i.path.clone(),
+                paths: [i.path.clone()],
+                agents: [],
+                explanation: "${i.detail}.",
+                recommendation: "Revisa la ruta, los límites (--max-files) o la caché antes de ejecutar sincronizaciones.",
+            })
+        }
+    }
+
+    check_skill_metadata(scan_report.skills, mut r)
+    r.findings_count = r.findings.len()
+    r.status = if r.critical_count > 0 { "critical" }
+        else if r.warning_count > 0 { "warn" }
+        else { "healthy" }
+    r
+}
+
+priv fn doctor_exit(r: DoctorReport, strict: bool, conflict: bool, drift: bool) -> u8 {
+    if r.critical_count > 0 { return 1u8 }
+    if strict && r.warning_count > 0 { return 1u8 }
+    if conflict || drift {
+        for f in r.findings {
+            if conflict && (f.category == "duplicate_skill" || f.category == "diverged_content") && f.severity != "info" {
+                return 1u8
+            }
+            if drift && (f.category == "diverged_content" || f.category == "invocation_mismatch") {
+                return 1u8
+            }
+        }
+    }
+    0u8
+}
+
+fn format_doctor(r: DoctorReport) -> str fails { std.Malformed } {
+    let out = "${APP_ENGINE} doctor ${APP_VERSION} (read-only)\n"
+    out.push("status=${r.status} roots=${r.roots_scanned} skills=${r.skills_found} unique=${r.unique_names} shared_ok=${r.shared_ok_count}\n")
+    out.push("findings=${r.findings_count} critical=${r.critical_count} warning=${r.warning_count} info=${r.info_count} ok=${r.ok_count}\n")
+    let partial = for f in r.findings {
+        if f.id == "DR-ACC-001" || f.id == "DR-CFG-006" { break true }
+    } else { false }
+    if partial {
+        out.push("cobertura=parcial (inventario incompleto)\n")
+    }
+    for f in r.findings {
+        out.push("[${sanitized(f.severity)?}] ${sanitized(f.id)?} (${sanitized(f.category)?}) ${sanitized(f.title)?}: ${sanitized(f.subject)?}\n")
+        out.push("  ${sanitized(f.explanation)?}\n")
+        for p in f.paths { out.push("  ruta: ${sanitized(p)?}\n") }
+        out.push("  acción: ${sanitized(f.recommendation)?}\n")
+    }
+    out
+}

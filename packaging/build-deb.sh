@@ -40,14 +40,36 @@ sed 's|^Exec=.*|Exec="/usr/local/bin/chopux-blood-launcher"|' \
 chmod 0644 "${STAGE_DEB}/usr/share/applications/${PKG_NAME}.desktop"
 install -m 0644 "${ROOT_DIR}/packaging/chopux-blood.svg" \
   "${STAGE_DEB}/usr/share/icons/hicolor/scalable/apps/${PKG_NAME}.svg"
-for doc in README.md CHANGELOG.md LICENSE; do
+for doc in README.md README.en.md CHANGELOG.md LICENSE; do
   if [[ -f "${ROOT_DIR}/${doc}" ]]; then
     install -m 0644 "${ROOT_DIR}/${doc}" "${STAGE_DEB}/usr/share/doc/${PKG_NAME}/${doc}"
   fi
 done
+if [[ -f "${ROOT_DIR}/docs/mcp-integration.md" ]]; then
+  mkdir -p "${STAGE_DEB}/usr/share/doc/${PKG_NAME}/docs"
+  install -m 0644 "${ROOT_DIR}/docs/mcp-integration.md" "${STAGE_DEB}/usr/share/doc/${PKG_NAME}/docs/mcp-integration.md"
+fi
 if [[ -d "${ROOT_DIR}/schema" ]]; then
   mkdir -p "${STAGE_DEB}/usr/share/doc/${PKG_NAME}/schema"
   install -m 0644 "${ROOT_DIR}"/schema/*.json "${STAGE_DEB}/usr/share/doc/${PKG_NAME}/schema/"
+fi
+mkdir -p "${STAGE_DEB}/usr/share/bash-completion/completions" \
+         "${STAGE_DEB}/usr/share/zsh/vendor-completions" \
+         "${STAGE_DEB}/usr/share/fish/vendor_completions.d"
+"${BIN_SRC}" --completions bash > "${STAGE_DEB}/usr/share/bash-completion/completions/${PKG_NAME}"
+"${BIN_SRC}" --completions zsh  > "${STAGE_DEB}/usr/share/zsh/vendor-completions/_${PKG_NAME}"
+"${BIN_SRC}" --completions fish > "${STAGE_DEB}/usr/share/fish/vendor_completions.d/${PKG_NAME}.fish"
+chmod 0644 \
+  "${STAGE_DEB}/usr/share/bash-completion/completions/${PKG_NAME}" \
+  "${STAGE_DEB}/usr/share/zsh/vendor-completions/_${PKG_NAME}" \
+  "${STAGE_DEB}/usr/share/fish/vendor_completions.d/${PKG_NAME}.fish"
+
+GLIBC_MIN="2.34"
+if command -v objdump >/dev/null 2>&1; then
+  DETECTED_GLIBC="$(objdump -T "${BIN_SRC}" 2>/dev/null | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -Vu | tail -n 1 || true)"
+  if [[ -n "${DETECTED_GLIBC}" ]]; then
+    GLIBC_MIN="${DETECTED_GLIBC}"
+  fi
 fi
 
 INSTALLED_SIZE="$(du -sk "${STAGE_DEB}/usr" | awk '{print $1}')"
@@ -59,14 +81,14 @@ Section: utils
 Priority: optional
 Architecture: ${PKG_ARCH}
 Installed-Size: ${INSTALLED_SIZE}
-Depends: libc6 (>= 2.27)
+Depends: libc6 (>= ${GLIBC_MIN})
 Maintainer: ${MAINTAINER}
 Homepage: https://github.com/Alecwce/chopux-blood
-Description: Auditor CLI y TUI ultrarrápido de skills para agentes IA (Blood 0.0.25)
+Description: Auditor CLI, Doctor, MCP y TUI de skills para agentes IA (Blood 0.0.25)
  Binario nativo Linux x86_64 compilado con Blood 0.0.25 sin runtime GTK ni
- WebKit. Escanea carpetas de skills de agentes IA y detecta duplicados y
- conflictos en milisegundos dependiendo únicamente de libc6. Incluye TUI
- Andean Cyber-Loom y lanzador de escritorio .desktop.
+ WebKit. Escanea carpetas de skills de agentes IA, ejecuta diagnósticos de
+ solo lectura (doctor), sincroniza con plan_id SHA-256 y rollback seguro, e
+ incluye servidor MCP stdio, autocompletado shell y TUI Andean Cyber-Loom.
 EOF
 
 dpkg-deb --build --root-owner-group "${STAGE_DEB}" "${DEB_FILE}"
@@ -77,15 +99,24 @@ install -m 0755 "${ROOT_DIR}/packaging/install.sh" "${STAGE_TAR}/install.sh"
 install -m 0755 "${ROOT_DIR}/packaging/chopux-blood-launcher" "${STAGE_TAR}/chopux-blood-launcher"
 install -m 0644 "${ROOT_DIR}/packaging/chopux-blood.desktop" "${STAGE_TAR}/chopux-blood.desktop"
 install -m 0644 "${ROOT_DIR}/packaging/chopux-blood.svg" "${STAGE_TAR}/chopux-blood.svg"
-for doc in README.md CHANGELOG.md LICENSE; do
+for doc in README.md README.en.md CHANGELOG.md LICENSE; do
   if [[ -f "${ROOT_DIR}/${doc}" ]]; then
     install -m 0644 "${ROOT_DIR}/${doc}" "${STAGE_TAR}/${doc}"
   fi
 done
+if [[ -f "${ROOT_DIR}/docs/mcp-integration.md" ]]; then
+  mkdir -p "${STAGE_TAR}/docs"
+  install -m 0644 "${ROOT_DIR}/docs/mcp-integration.md" "${STAGE_TAR}/docs/mcp-integration.md"
+fi
 if [[ -d "${ROOT_DIR}/schema" ]]; then
   mkdir -p "${STAGE_TAR}/schema"
   install -m 0644 "${ROOT_DIR}"/schema/*.json "${STAGE_TAR}/schema/"
 fi
+mkdir -p "${STAGE_TAR}/completions"
+"${BIN_SRC}" --completions bash > "${STAGE_TAR}/completions/${PKG_NAME}.bash"
+"${BIN_SRC}" --completions zsh  > "${STAGE_TAR}/completions/_${PKG_NAME}"
+"${BIN_SRC}" --completions fish > "${STAGE_TAR}/completions/${PKG_NAME}.fish"
+chmod 0644 "${STAGE_TAR}/completions/"*
 
 tar -C "${DIST_DIR}" -czf "${TAR_FILE}" "$(basename "${STAGE_TAR}")"
 

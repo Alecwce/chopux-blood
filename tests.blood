@@ -561,7 +561,7 @@ test "TUI preview shows actionable sync plan" {
     provide { std.sys.MemFs } {
         seed_skill("/h/.agents/skills", "same")?
         seed_skill("/h/.codex/skills", "same")?
-        let plan = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "dedupe", false)
+        let plan = sync_plan(sync_options("/h", "", "", []), "dedupe", false)
         let st = tui_fixture()
         st.show_preview = true
         st.preview = .Some(plan)
@@ -606,12 +606,23 @@ fn seed_pair() needs { std.sys.Fs } fails { std.sys.IoError } {
     seed_skill("/h/.codex/skills", "same")?
 }
 
+fn apply_with_plan(home: str, hub: str, targets: str, mode: str) -> SyncReport needs { std.sys.Fs } {
+    let preview = sync_plan(sync_options(home, hub, targets, []), mode, false)
+    let opts = SyncOptions {
+        home: home.clone(), hub: hub.clone(), targets: targets.clone(),
+        sources: [], expected_plan_id: preview.plan_id, keep_backups: false,
+    }
+    sync_plan(opts, mode, true)
+}
+
 test "dedupe dry run preserves physical copies" {
     provide { std.sys.MemFs } {
         seed_pair()?
-        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "dedupe", false)
+        let r = sync_plan(sync_options("/h", "", "", []), "dedupe", false)
         assert r.planned_count == 1
         assert r.applied_count == 0
+        assert r.plan_valid
+        assert is_hex64(r.plan_id)
         assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.codex/skills/demo"
     }
 }
@@ -619,9 +630,10 @@ test "dedupe dry run preserves physical copies" {
 test "dedupe replaces entire identical folder with hub link" {
     provide { std.sys.MemFs } {
         seed_pair()?
-        let r = sync_plan(SyncOptions { home: "/h", hub: "/h/.codex/skills", targets: "", sources: [] }, "dedupe", true)
+        let r = apply_with_plan("/h", "/h/.codex/skills", "", "dedupe")
         assert r.applied_count == 1
         assert r.errors_count == 0
+        assert r.plan_valid
         assert std.sys.Fs.resolve("/h/.agents/skills/demo")? == "/h/.codex/skills/demo"
         assert !optional_path("/h/.agents/skills", "demo.chopux-bak")
     }
@@ -631,7 +643,7 @@ test "dedupe protects differing references" {
     provide { std.sys.MemFs } {
         seed_pair()?
         std.sys.write_text("/h/.codex/skills/demo/reference/a.md", "diff")?
-        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "dedupe", true)
+        let r = apply_with_plan("/h", "", "", "dedupe")
         assert r.applied_count == 0
         assert r.actions[0].kind == "skipped_diverged"
         assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.codex/skills/demo"
@@ -642,7 +654,7 @@ test "dedupe protects diverged skills" {
     provide { std.sys.MemFs } {
         seed_pair()?
         std.sys.write_text("/h/.codex/skills/demo/SKILL.md", "different")?
-        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "dedupe", true)
+        let r = apply_with_plan("/h", "", "", "dedupe")
         assert r.applied_count == 0
         assert r.actions[0].kind == "skipped_diverged"
     }
@@ -653,7 +665,7 @@ test "sync propagates to installed agents excluding system skills" {
         seed_skill("/h/.agents/skills", "same")?
         seed_skill("/h/.codex/skills/.system", "private")?
         std.sys.Fs.make_dir_all("/h/.gemini/skills")?
-        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "sync", true)
+        let r = apply_with_plan("/h", "", "", "sync")
         assert r.applied_count == 2
         assert std.sys.Fs.resolve("/h/.gemini/skills/demo")? == "/h/.agents/skills/demo"
         assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.agents/skills/demo"
@@ -664,9 +676,9 @@ test "sync second apply has no work" {
     provide { std.sys.MemFs } {
         seed_pair()?
         std.sys.Fs.make_dir_all("/h/.gemini/skills")?
-        let first = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "sync", true)
+        let first = apply_with_plan("/h", "", "", "sync")
         assert first.applied_count == 2
-        let second = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "sync", true)
+        let second = apply_with_plan("/h", "", "", "sync")
         assert second.planned_count == 0
         assert second.applied_count == 0
         assert second.errors_count == 0
@@ -677,9 +689,10 @@ test "dedupe preserves existing backup" {
     provide { std.sys.MemFs } {
         seed_pair()?
         std.sys.Fs.make_dir_all("/h/.codex/skills/demo.chopux-bak")?
-        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "dedupe", true)
+        let r = apply_with_plan("/h", "", "", "dedupe")
         assert r.errors_count == 1
         assert r.applied_count == 0
+        assert r.backups_kept.len() == 1
         assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.codex/skills/demo"
     }
 }
@@ -689,7 +702,7 @@ test "sync propagates to windsurf skills and respects targets" {
         seed_skill("/h/.agents/skills", "same")?
         std.sys.Fs.make_dir_all("/h/.windsurf/skills")?
         std.sys.Fs.make_dir_all("/h/.gemini/skills")?
-        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "windsurf", sources: [] }, "sync", true)
+        let r = apply_with_plan("/h", "", "windsurf", "sync")
         assert r.applied_count == 1
         assert r.errors_count == 0
         assert std.sys.Fs.resolve("/h/.windsurf/skills/demo")? == "/h/.agents/skills/demo"
@@ -702,7 +715,7 @@ test "sync never propagates into read-only agent roots" {
         seed_skill("/h/.agents/skills", "same")?
         std.sys.Fs.make_dir_all("/h/.windsurf/rules")?
         std.sys.Fs.make_dir_all("/h/.codex/agents")?
-        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "", sources: [] }, "sync", true)
+        let r = apply_with_plan("/h", "", "", "sync")
         assert r.applied_count == 0
         assert !optional_path("/h/.windsurf/rules", "demo")
         assert !optional_path("/h/.codex/agents", "demo")
@@ -718,11 +731,14 @@ test "MCP initialize list and notifications" {
         assert init.contains("\"tools\"")
         let list = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}", .None, .Some("."))
         assert list.contains("\"scan_skills\"")
+        assert list.contains("\"doctor\"")
         assert list.contains("\"diff_snapshot\"")
         assert list.contains("\"plan_sync\"")
         assert list.contains("\"apply_sync\"")
         let note = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", .None, .Some("."))
         assert note.is_empty()
+        let null_id = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}", .None, .Some("."))
+        assert null_id.contains("-32600")
         let bad = mcp_handle_line("{not json", .None, .Some("."))
         assert bad.contains("-32700")
         let missing = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}", .None, .Some("."))
@@ -730,7 +746,7 @@ test "MCP initialize list and notifications" {
     }
 }
 
-test "MCP scan_skills and diff_snapshot are read-only" {
+test "MCP scan_skills doctor and diff_snapshot are read-only" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/a/review")?
         std.sys.Fs.make_dir_all("/b/review")?
@@ -741,23 +757,51 @@ test "MCP scan_skills and diff_snapshot are read-only" {
         assert call.contains("\"conflicts_count\":1")
         assert call.contains("\"schema_version\":1")
         assert call.contains("chopux-blood-")
-        let snap_call = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"scan_skills\",\"arguments\":{\"roots\":[\"/a\",\"/b\"],\"include_skills\":true}}}", .None, .Some("."))
-        assert snap_call.contains("\"skills_found\":2")
+        let baseline_report = scan_roots(["/a", "/b"])
+        std.sys.write_text("/snap.json", std.json.encode(baseline_report))?
+        std.sys.write_text("/b/review/SKILL.md", "---\nname: review\n---\nC\n")?
+        let diff_call = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"diff_snapshot\",\"arguments\":{\"snapshot\":\"/snap.json\",\"roots\":[\"/a\",\"/b\"]}}}", .None, .Some("."))
+        assert diff_call.contains("\"isError\":false")
+        assert diff_call.contains("\"modified_count\":1")
+        let doc_call = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"doctor\",\"arguments\":{\"roots\":[\"/a\",\"/b\"]}}}", .None, .Some("."))
+        assert doc_call.contains("\"isError\":false")
+        assert doc_call.contains("\"read_only\":true")
+        assert doc_call.contains("\"DR-DIV-001\"")
     }
 }
 
-test "MCP plan_sync is dry run and apply_sync requires confirm" {
+test "MCP plan_sync is dry run and apply_sync binds plan_id" {
     provide { std.sys.MemFs } {
         seed_pair()?
-        let plan = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"plan_sync\",\"arguments\":{\"mode\":\"dedupe\"}}}", .Some("/h"), .Some("."))
-        assert plan.contains("\"dry_run\":true")
-        assert plan.contains("\"planned_count\":1")
+        let plan_resp = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"plan_sync\",\"arguments\":{\"mode\":\"dedupe\"}}}", .Some("/h"), .Some("."))
+        assert plan_resp.contains("\"dry_run\":true")
+        assert plan_resp.contains("\"planned_count\":1")
+        let parsed = std.json.Value.parse(plan_resp)?
+        let sc = jfield(jfield(parsed, "result") ?? parsed, "structuredContent")
+        let plan_id = jstring(sc, "plan_id", "")
+        assert is_hex64(plan_id)
         assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.codex/skills/demo"
-        let denied = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\"}}}", .Some("/h"), .Some("."))
-        assert denied.contains("\"isError\":true")
-        assert denied.contains("confirm=true")
+        let no_confirm = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"plan_id\":\"$plan_id\"}}}", .Some("/h"), .Some("."))
+        assert no_confirm.contains("\"isError\":true")
+        assert no_confirm.contains("confirm=true")
+        let no_plan = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"confirm\":true}}}", .Some("/h"), .Some("."))
+        assert no_plan.contains("\"isError\":true")
+        assert no_plan.contains("plan_id")
+        let bad_plan = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"confirm\":true,\"plan_id\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}}", .Some("/h"), .Some("."))
+        assert bad_plan.contains("\"isError\":true")
+        assert bad_plan.contains("plan_stale")
         assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.codex/skills/demo"
-        let applied = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"confirm\":true}}}", .Some("/h"), .Some("."))
+        // Mutate a reference file after plan_sync -> plan must be invalidated
+        std.sys.write_text("/h/.codex/skills/demo/reference/a.md", "tampered")?
+        let stale = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"confirm\":true,\"plan_id\":\"$plan_id\"}}}", .Some("/h"), .Some("."))
+        assert stale.contains("\"isError\":true")
+        assert stale.contains("plan_stale")
+        assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.codex/skills/demo"
+        // Restore, re-plan, then apply with matching plan_id
+        std.sys.write_text("/h/.codex/skills/demo/reference/a.md", "same")?
+        let plan2 = sync_plan(sync_options("/h", "", "", []), "dedupe", false)
+        assert plan2.plan_id == plan_id
+        let applied = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"confirm\":true,\"plan_id\":\"$plan_id\"}}}", .Some("/h"), .Some("."))
         assert applied.contains("\"isError\":false")
         assert applied.contains("\"applied_count\":1")
         assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.agents/skills/demo"
@@ -769,9 +813,562 @@ test "sync filters destinations and protects occupied entries" {
         seed_skill("/h/.agents/skills", "same")?
         std.sys.Fs.make_dir_all("/h/.codex/skills/demo")?
         std.sys.Fs.make_dir_all("/h/.gemini/skills")?
-        let r = sync_plan(SyncOptions { home: "/h", hub: "", targets: "codex", sources: [] }, "sync", true)
+        let r = apply_with_plan("/h", "", "codex", "sync")
         assert r.applied_count == 0
         assert r.actions[0].kind == "skipped_exists"
         assert !optional_path("/h/.gemini/skills", "demo")
+    }
+}
+
+test "sync requires plan_id and invalidates on drift or new file" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        std.sys.Fs.make_dir_all("/h/.gemini/skills")?
+        let missing = sync_plan(sync_options("/h", "", "", []), "sync", true)
+        assert !missing.plan_valid
+        assert missing.dry_run
+        assert missing.applied_count == 0
+        assert missing.issues[0].kind == "plan_required"
+        let dry = sync_plan(sync_options("/h", "", "", []), "sync", false)
+        std.sys.write_text("/h/.gemini/skills/demo", "occupy")?
+        let stale = sync_plan(SyncOptions {
+            home: "/h", hub: "", targets: "", sources: [],
+            expected_plan_id: dry.plan_id, keep_backups: false,
+        }, "sync", true)
+        assert !stale.plan_valid
+        assert stale.dry_run
+        assert stale.applied_count == 0
+        assert stale.issues[0].kind == "plan_stale"
+        assert std.sys.Fs.read_text("/h/.gemini/skills/demo")? == "occupy"
+    }
+}
+
+test "sync protects dangling symlink and flags unknown target" {
+    provide { std.sys.MemFs } {
+        seed_skill("/h/.agents/skills", "same")?
+        std.sys.Fs.make_dir_all("/h/.gemini/skills")?
+        std.sys.Fs.symlink("/nope", "/h/.gemini/skills/demo")?
+        let r = sync_plan(sync_options("/h", "", "antigravity", []), "sync", false)
+        assert r.actions.len() == 1
+        assert r.actions[0].kind == "skipped_broken_link"
+        assert entry_exists_nofollow("/h/.gemini/skills/demo")
+        let bad = sync_plan(sync_options("/h", "", "bogus", []), "sync", false)
+        assert bad.errors_count == 1
+        assert bad.issues[0].kind == "unknown_target"
+    }
+}
+
+test "sync keep_backups retains backup and load_plan_file validates dry run" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        let opts_dry = SyncOptions {
+            home: "/h", hub: "", targets: "", sources: [],
+            expected_plan_id: "", keep_backups: true,
+        }
+        let dry = sync_plan(opts_dry, "dedupe", false)
+        std.sys.write_text("/plan.json", std.json.encode(dry))?
+        let loaded = load_plan_file("/plan.json")
+        assert loaded is .Some(_)
+        let r = sync_plan(SyncOptions {
+            home: "/h", hub: "", targets: "", sources: [],
+            expected_plan_id: dry.plan_id, keep_backups: true,
+        }, "dedupe", true)
+        assert r.applied_count == 1
+        assert r.errors_count == 0
+        assert r.backups_kept.len() == 1
+        assert entry_exists_nofollow("/h/.codex/skills/demo.chopux-bak")
+        std.sys.write_text("/applied.json", std.json.encode(r))?
+        assert load_plan_file("/applied.json") is .None
+    }
+}
+
+test "sync rollback restores directory and protects externally swapped symlink" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        std.sys.Fs.make_dir_all("/h/.gemini/skills")?
+        let r = SyncReport {
+            schema_version: 1, engine: "${APP_ENGINE}-${APP_VERSION}", mode: "sync",
+            dry_run: false, hub: "/h/.agents/skills", targets: [],
+            planned_count: 2, applied_count: 2, skipped_count: 0, errors_count: 1,
+            actions: [
+                SyncAction { kind: "dedupe_symlink", skill: "demo", agent: "codex", target: "/h/.codex/skills/demo", source: "/h/.agents/skills/demo", detail: "", applied: true },
+                SyncAction { kind: "link_skill", skill: "demo", agent: "antigravity", target: "/h/.gemini/skills/demo", source: "/h/.agents/skills/demo", detail: "", applied: true },
+            ],
+            issues: [], plan_id: "", expected_plan_id: "", plan_valid: true, backups_kept: [], rolled_back_count: 0,
+        }
+        std.sys.Fs.rename("/h/.codex/skills/demo", "/h/.codex/skills/demo.chopux-bak")?
+        std.sys.Fs.symlink("/h/.agents/skills/demo", "/h/.codex/skills/demo")?
+        std.sys.Fs.symlink("/h/.agents/skills/demo", "/h/.gemini/skills/demo")?
+        let journal: Vec<AppliedOp> = [
+            AppliedOp { action_index: 0, kind: "dedupe_symlink", target: "/h/.codex/skills/demo", backup: "/h/.codex/skills/demo.chopux-bak", source: "/h/.agents/skills/demo" },
+            AppliedOp { action_index: 1, kind: "link_skill", target: "/h/.gemini/skills/demo", backup: "", source: "/h/.agents/skills/demo" },
+        ]
+        rollback_journal(mut r, journal)
+        assert r.rolled_back_count == 2
+        assert r.applied_count == 0
+        assert !r.actions[0].applied
+        assert !r.actions[1].applied
+        assert std.sys.Fs.lstat("/h/.codex/skills/demo")?.kind == std.sys.FileKind.Dir
+        assert !entry_exists_nofollow("/h/.gemini/skills/demo")
+        assert !entry_exists_nofollow("/h/.codex/skills/demo.chopux-bak")
+        // Now simulate symlink swapped externally before rollback: must keep backup!
+        std.sys.Fs.rename("/h/.codex/skills/demo", "/h/.codex/skills/demo.chopux-bak")?
+        std.sys.Fs.symlink("/other/place", "/h/.codex/skills/demo")?
+        let r2 = SyncReport {
+            schema_version: 1, engine: "${APP_ENGINE}-${APP_VERSION}", mode: "dedupe",
+            dry_run: false, hub: "/h/.agents/skills", targets: [],
+            planned_count: 1, applied_count: 1, skipped_count: 0, errors_count: 1,
+            actions: [
+                SyncAction { kind: "dedupe_symlink", skill: "demo", agent: "codex", target: "/h/.codex/skills/demo", source: "/h/.agents/skills/demo", detail: "", applied: true },
+            ],
+            issues: [], plan_id: "", expected_plan_id: "", plan_valid: true, backups_kept: [], rolled_back_count: 0,
+        }
+        rollback_journal(mut r2, [
+            AppliedOp { action_index: 0, kind: "dedupe_symlink", target: "/h/.codex/skills/demo", backup: "/h/.codex/skills/demo.chopux-bak", source: "/h/.agents/skills/demo" },
+        ])
+        assert r2.rolled_back_count == 0
+        assert r2.backups_kept.len() == 1
+        assert entry_exists_nofollow("/h/.codex/skills/demo.chopux-bak")
+        assert std.sys.Fs.read_link("/h/.codex/skills/demo")? == "/other/place"
+    }
+}
+
+test "doctor detects all categories and remains read-only" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.agents/skills/shared_ok")?
+        std.sys.Fs.make_dir_all("/h/.gemini/skills")?
+        std.sys.write_text("/h/.agents/skills/shared_ok/SKILL.md", "---\nname: shared_ok\ndescription: ok\n---\nbody\n")?
+        std.sys.Fs.symlink("/h/.agents/skills/shared_ok/SKILL.md", "/h/.gemini/skills/shared_ok.md")?
+        // identical duplicate
+        std.sys.Fs.make_dir_all("/h/.codex/skills/dup")?
+        std.sys.Fs.make_dir_all("/h/.claude/skills/dup")?
+        std.sys.write_text("/h/.codex/skills/dup/SKILL.md", "---\nname: dup\n---\nsame\n")?
+        std.sys.write_text("/h/.claude/skills/dup/SKILL.md", "---\nname: dup\n---\nsame\n")?
+        // diverged + invocation mismatch
+        std.sys.Fs.make_dir_all("/h/.codex/skills/drift/agents")?
+        std.sys.Fs.make_dir_all("/h/.claude/skills/drift")?
+        std.sys.write_text("/h/.codex/skills/drift/SKILL.md", "---\nname: drift\ndisable-model-invocation: true\n---\nv1\n")?
+        std.sys.write_text("/h/.codex/skills/drift/agents/openai.yaml", "policy:\n  allow_implicit_invocation: true\n")?
+        std.sys.write_text("/h/.claude/skills/drift/SKILL.md", "---\nname: drift\n---\nv2\n")?
+        // broken link + leftover backup
+        std.sys.Fs.symlink("/missing/target", "/h/.gemini/skills/broken.md")?
+        std.sys.Fs.make_dir_all("/h/.codex/skills/old.chopux-bak")?
+        // invalid metadata
+        std.sys.Fs.make_dir_all("/h/.gemini/skills/badmeta")?
+        std.sys.write_text("/h/.gemini/skills/badmeta/SKILL.md", "---\nname: \"unclosed\nalwaysApply: maybe\n")?
+        let roots: Vec<DiscoveredRoot> = [
+            explicit_root("/h/.agents/skills"),
+            explicit_root("/h/.gemini/skills"),
+            explicit_root("/h/.codex/skills"),
+            explicit_root("/h/.claude/skills"),
+        ]
+        let doc = doctor_scan(roots, [], "/ro-cache.json", "/missing-hub", "unknown_agent", false, MAX_FILES)
+        assert doc.read_only
+        assert doc.status == "critical"
+        assert !optional_path("/", "ro-cache.json")
+        assert entry_exists_nofollow("/h/.codex/skills/old.chopux-bak")
+        let encoded = std.json.encode(doc)
+        assert encoded.contains("DR-SHR-001")
+        assert encoded.contains("DR-DUP-001")
+        assert encoded.contains("DR-DIV-001")
+        assert encoded.contains("DR-INV-001")
+        assert encoded.contains("DR-INV-002")
+        assert encoded.contains("DR-LNK-001")
+        assert encoded.contains("DR-META-001")
+        assert encoded.contains("DR-CFG-001")
+        assert encoded.contains("DR-CFG-002")
+        assert encoded.contains("DR-CFG-003")
+        assert encoded.contains("DR-CFG-004")
+        let text = format_doctor(doc)?
+        assert text.contains("read-only")
+        assert doctor_exit(doc, false, false, false) == 1u8
+    }
+}
+
+test "doctor reports permission_denied and io issues as inaccessible_dir" {
+    provide { std.sys.MemFs } {
+        let issues: Vec<ScanIssue> = [ScanIssue { kind: "permission_denied", path: "/secret/skills", detail: "Cannot list directory (permission denied)" }]
+        let doc = doctor_scan([], issues, "", "", "", true, MAX_FILES)
+        assert doc.status == "critical"
+        assert doc.findings[0].id == "DR-ACC-001"
+        assert doc.findings[0].category == "inaccessible_dir"
+    }
+}
+
+test "doctor healthy report exits 0" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.agents/skills/clean")?
+        std.sys.write_text("/h/.agents/skills/clean/SKILL.md", "---\nname: clean\ndescription: Clean skill\n---\n# Clean\n")?
+        let doc = doctor_scan([explicit_root("/h/.agents/skills")], [], "", "", "", true, MAX_FILES)
+        assert doc.status == "healthy"
+        assert doc.critical_count == 0
+        assert doc.warning_count == 0
+        assert doctor_exit(doc, true, true, true) == 0u8
+    }
+}
+
+test "shell completions cover bash zsh fish" {
+    assert shell_completions("bash") is .Some(b) && b.contains("--plan-id") && b.contains("doctor")
+    assert shell_completions("zsh") is .Some(z) && z.contains("#compdef chopux-blood")
+    assert shell_completions("fish") is .Some(f) && f.contains("complete -c chopux-blood")
+    assert shell_completions("powershell") is .None
+}
+
+test "sync invalidates plan when source changes or copy becomes symlink" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        let dry = sync_plan(sync_options("/h", "", "", []), "dedupe", false)
+        assert is_hex64(dry.plan_id)
+        // Mutate source file after dry-run
+        std.sys.write_text("/h/.agents/skills/demo/SKILL.md", "same-modified")?
+        let stale_src = sync_plan(SyncOptions {
+            home: "/h", hub: "", targets: "", sources: [],
+            expected_plan_id: dry.plan_id.clone(), keep_backups: false,
+        }, "dedupe", true)
+        assert !stale_src.plan_valid
+        assert stale_src.dry_run
+        assert stale_src.applied_count == 0
+        assert stale_src.issues[0].kind == "plan_stale"
+        // Restore source, replace target copy with symlink -> must still reject
+        std.sys.write_text("/h/.agents/skills/demo/SKILL.md", "same")?
+        std.sys.Fs.remove_tree("/h/.codex/skills/demo")?
+        std.sys.Fs.symlink("/h/.agents/skills/demo", "/h/.codex/skills/demo")?
+        let stale_link = sync_plan(SyncOptions {
+            home: "/h", hub: "", targets: "", sources: [],
+            expected_plan_id: dry.plan_id.clone(), keep_backups: false,
+        }, "dedupe", true)
+        assert !stale_link.plan_valid
+        assert stale_link.applied_count == 0
+        assert stale_link.issues[0].kind == "plan_stale"
+        assert std.sys.Fs.lstat("/h/.codex/skills/demo")?.kind == std.sys.FileKind.Symlink
+    }
+}
+
+test "doctor detects mdc invalid metadata utf8 content duplicates and openai yaml syntax" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/.cursor/rules")?
+        std.sys.Fs.make_dir_all("/h/.codex/skills/bad-yaml/agents")?
+        std.sys.Fs.make_dir_all("/h/.codex/skills/bin")?
+        std.sys.Fs.make_dir_all("/h/.agents/skills")?
+        std.sys.write_text("/.cursor/rules/no-fm.mdc", "plain rule without yaml\n")?
+        std.sys.write_text("/h/.codex/skills/bad-yaml/SKILL.md", "---\nname: bad-yaml\n---\nbody\n")?
+        std.sys.write_text("/h/.codex/skills/bad-yaml/agents/openai.yaml", "policy:\n  broken line without colon\n")?
+        std.sys.Fs.write("/h/.codex/skills/bin/SKILL.md", b"\xff\xfe")?
+        std.sys.write_text("/h/.agents/skills/dup-a.md", "identical body")?
+        std.sys.write_text("/h/.agents/skills/dup-b.md", "identical body")?
+        let roots: Vec<DiscoveredRoot> = [
+            explicit_root("/.cursor/rules"),
+            explicit_root("/h/.codex/skills"),
+            explicit_root("/h/.agents/skills"),
+        ]
+        let doc = doctor_scan(roots, [], "", "", "", true, MAX_FILES)
+        assert doc.status == "critical"
+        let encoded = std.json.encode(doc)
+        assert encoded.contains("DR-META-001")
+        assert encoded.contains("DR-META-002")
+        assert encoded.contains("DR-META-003")
+        assert encoded.contains("DR-DUP-002")
+    }
+}
+
+test "MCP apply_sync supports keep_backups and rejects malformed plan_id" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        let malformed = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"confirm\":true,\"plan_id\":\"not-a-hash\"}}}", .Some("/h"), .Some("."))
+        assert malformed.contains("\"isError\":true")
+        assert malformed.contains("64 caracteres")
+        let plan_resp = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"plan_sync\",\"arguments\":{\"mode\":\"dedupe\",\"keep_backups\":true}}}", .Some("/h"), .Some("."))
+        let parsed = std.json.Value.parse(plan_resp)?
+        let sc = jfield(jfield(parsed, "result") ?? parsed, "structuredContent")
+        let pid = jstring(sc, "plan_id", "")
+        let applied = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"confirm\":true,\"plan_id\":\"$pid\",\"keep_backups\":true}}}", .Some("/h"), .Some("."))
+        assert applied.contains("\"isError\":false")
+        assert applied.contains("\"applied_count\":1")
+        assert entry_exists_nofollow("/h/.codex/skills/demo.chopux-bak")
+    }
+}
+
+fn run_tempdir_sync_doctor(base: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a_dir = "$base/.agents/skills/alpha"
+    let c_dir = "$base/.codex/skills/alpha"
+    std.sys.Fs.make_dir_all("$a_dir/reference")?
+    std.sys.Fs.make_dir_all("$c_dir/reference")?
+    std.sys.write_text("$a_dir/SKILL.md", "---\nname: alpha\ndescription: Real fs test\n---\nbody\n")?
+    std.sys.write_text("$c_dir/SKILL.md", "---\nname: alpha\ndescription: Real fs test\n---\nbody\n")?
+    std.sys.write_text("$a_dir/reference/r.md", "ref")?
+    std.sys.write_text("$c_dir/reference/r.md", "ref")?
+    let dry = sync_plan(SyncOptions {
+        home: base.clone(), hub: "", targets: "", sources: [],
+        expected_plan_id: "", keep_backups: true,
+    }, "dedupe", false)
+    if dry.planned_count != 1 || !is_hex64(dry.plan_id) { return false }
+    let applied = sync_plan(SyncOptions {
+        home: base.clone(), hub: "", targets: "", sources: [],
+        expected_plan_id: dry.plan_id, keep_backups: true,
+    }, "dedupe", true)
+    if applied.applied_count != 1 || applied.errors_count != 0 || applied.backups_kept.len() != 1 { return false }
+    if std.sys.Fs.lstat(c_dir)?.kind != std.sys.FileKind.Symlink { return false }
+    if !entry_exists_nofollow("$c_dir.chopux-bak") { return false }
+    let doc = doctor_scan([explicit_root("$base/.agents/skills"), explicit_root("$base/.codex/skills")], [], "", "", "", true, MAX_FILES)
+    doc.shared_ok_count == 1 && doc.critical_count == 0 && doc.warning_count == 1
+}
+
+test "sync and doctor work with real temporary directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("chopux-blood-test-")?
+        let base = tmp.path()
+        let ok = try { run_tempdir_sync_doctor(base)? } catch {
+            std.sys.IoError { .. } => false
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert ok
+    }
+}
+
+test "doctor never creates or alters cache files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.agents/skills/clean")?
+        std.sys.write_text("/h/.agents/skills/clean/SKILL.md", "---\nname: clean\ndescription: ok\n---\nbody\n")?
+        let roots: Vec<DiscoveredRoot> = [explicit_root("/h/.agents/skills")]
+        let doc1 = doctor_scan(roots, [], "/missing-cache.json", "", "", true, MAX_FILES)
+        assert doc1.read_only
+        assert !optional_path("/", "missing-cache.json")
+        let raw_cache = "{\"schema_version\":2,\"entries\":[]}"
+        std.sys.write_text("/pre-cache.json", raw_cache)?
+        let doc2 = doctor_scan(roots, [], "/pre-cache.json", "", "", true, MAX_FILES)
+        assert doc2.read_only
+        assert std.sys.Fs.read_text("/pre-cache.json")? == raw_cache
+        std.sys.write_text("/corrupt-cache.json", "{not-json")?
+        let doc3 = doctor_scan(roots, [], "/corrupt-cache.json", "", "", true, MAX_FILES)
+        assert doc3.read_only
+        assert std.sys.Fs.read_text("/corrupt-cache.json")? == "{not-json"
+        assert std.json.encode(doc3).contains("cache_corrupt")
+    }
+}
+
+test "plan_id is order invariant and sensitive to effective options" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        std.sys.Fs.make_dir_all("/h/.gemini/skills")?
+        let r_a = explicit_root("/h/.agents/skills")
+        let r_c = explicit_root("/h/.codex/skills")
+        let p_order1 = sync_plan(sync_options("/h", "", "codex,antigravity", [r_a.clone(), r_c.clone()]), "sync", false)
+        let p_order2 = sync_plan(sync_options("/h", "", "antigravity,codex", [r_c.clone(), r_a.clone()]), "sync", false)
+        assert is_hex64(p_order1.plan_id)
+        assert p_order1.plan_id == p_order2.plan_id
+        let p_dedupe = sync_plan(sync_options("/h", "", "codex,antigravity", [r_a.clone(), r_c.clone()]), "dedupe", false)
+        assert p_dedupe.plan_id != p_order1.plan_id
+        let p_hub = sync_plan(sync_options("/h", "/h/.codex/skills", "codex,antigravity", [r_a.clone(), r_c.clone()]), "sync", false)
+        assert p_hub.plan_id != p_order1.plan_id
+        let p_targets = sync_plan(sync_options("/h", "", "codex", [r_a.clone(), r_c.clone()]), "sync", false)
+        assert p_targets.plan_id != p_order1.plan_id
+        let p_keep = sync_plan(SyncOptions {
+            home: "/h", hub: "", targets: "codex,antigravity", sources: [r_a, r_c],
+            expected_plan_id: "", keep_backups: true,
+        }, "sync", false)
+        assert p_keep.plan_id != p_order1.plan_id
+    }
+}
+
+test "sync invalidates plan on new skill or new agent root" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        let dry = sync_plan(sync_options("/h", "", "", []), "sync", false)
+        assert dry.plan_valid
+        // Add an unrelated skill in an existing root
+        seed_skill("/h/.agents/skills", "extra")?
+        std.sys.Fs.make_dir_all("/h/.agents/skills/extra")?
+        std.sys.write_text("/h/.agents/skills/extra/SKILL.md", "---\nname: extra\n---\nbody\n")?
+        let stale_root = sync_plan(SyncOptions {
+            home: "/h", hub: "", targets: "", sources: [],
+            expected_plan_id: dry.plan_id.clone(), keep_backups: false,
+        }, "sync", true)
+        assert !stale_root.plan_valid
+        assert stale_root.applied_count == 0
+        assert stale_root.issues[0].kind == "plan_stale"
+        // Remove extra skill, add a new agent directory
+        std.sys.Fs.remove_tree("/h/.agents/skills/extra")?
+        std.sys.Fs.make_dir_all("/h/.windsurf/skills")?
+        let stale_agent = sync_plan(SyncOptions {
+            home: "/h", hub: "", targets: "", sources: [],
+            expected_plan_id: dry.plan_id, keep_backups: false,
+        }, "sync", true)
+        assert !stale_agent.plan_valid
+        assert stale_agent.applied_count == 0
+        assert stale_agent.issues[0].kind == "plan_stale"
+        assert !optional_path("/h/.windsurf/skills", "demo")
+    }
+}
+
+test "execute_sync_ops rolls back first when second of three fails and leaves third untouched" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        std.sys.Fs.make_dir_all("/h/.gemini/skills")?
+        std.sys.Fs.make_dir_all("/h/.claude/skills")?
+        let src = "/h/.agents/skills/demo"
+        let tgt1 = "/h/.codex/skills/demo"
+        let tgt2 = "/h/.gemini/skills/demo"
+        let tgt3 = "/h/.claude/skills/demo"
+        let src_digest = tree_digest(src)
+        let tgt1_digest = tree_digest(tgt1)
+        // Occupy tgt2 after planning so op #2 fails
+        std.sys.write_text(tgt2, "external-blocker")?
+        let r = SyncReport {
+            schema_version: 1, engine: "${APP_ENGINE}-${APP_VERSION}", mode: "sync",
+            dry_run: false, hub: "/h/.agents/skills", targets: [],
+            planned_count: 3, applied_count: 0, skipped_count: 0, errors_count: 0,
+            actions: [
+                SyncAction { kind: "dedupe_symlink", skill: "demo", agent: "codex", target: tgt1.clone(), source: src.clone(), detail: "", applied: false },
+                SyncAction { kind: "link_skill", skill: "demo", agent: "antigravity", target: tgt2.clone(), source: src.clone(), detail: "", applied: false },
+                SyncAction { kind: "link_skill", skill: "demo", agent: "claude-code", target: tgt3.clone(), source: src.clone(), detail: "", applied: false },
+            ],
+            issues: [], plan_id: "", expected_plan_id: "", plan_valid: true, backups_kept: [], rolled_back_count: 0,
+        }
+        let ops: Vec<PlannedOp> = [
+            PlannedOp { action_index: 0, kind: "dedupe_symlink", target: tgt1.clone(), source: src.clone(), source_digest: src_digest.clone(), target_digest: tgt1_digest },
+            PlannedOp { action_index: 1, kind: "link_skill", target: tgt2.clone(), source: src.clone(), source_digest: src_digest.clone(), target_digest: "" },
+            PlannedOp { action_index: 2, kind: "link_skill", target: tgt3.clone(), source: src, source_digest: src_digest, target_digest: "" },
+        ]
+        execute_sync_ops(mut r, ops, false)
+        assert r.applied_count == 0
+        assert r.rolled_back_count == 1
+        assert r.errors_count == 1
+        assert !r.actions[0].applied
+        assert !r.actions[1].applied
+        assert !r.actions[2].applied
+        assert std.sys.Fs.lstat(tgt1)?.kind == std.sys.FileKind.Dir
+        assert !entry_exists_nofollow("$tgt1.chopux-bak")
+        assert std.sys.Fs.read_text(tgt2)? == "external-blocker"
+        assert !entry_exists_nofollow(tgt3)
+    }
+}
+
+test "incomplete inventory reports partial coverage and blocks sync apply" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.agents/skills/a")?
+        std.sys.Fs.make_dir_all("/h/.agents/skills/b")?
+        std.sys.Fs.make_dir_all("/h/.codex/skills")?
+        std.sys.write_text("/h/.agents/skills/a/SKILL.md", "---\nname: a\n---\nbody\n")?
+        std.sys.write_text("/h/.agents/skills/b/SKILL.md", "---\nname: b\n---\nbody\n")?
+        let doc = doctor_scan([explicit_root("/h/.agents/skills")], [], "", "", "", true, 1)
+        assert doc.status != "healthy"
+        assert std.json.encode(doc).contains("DR-CFG-006")
+        assert format_doctor(doc)?.contains("cobertura=parcial")
+        let perm_issues: Vec<ScanIssue> = [ScanIssue { kind: "permission_denied", path: "/h/.codex/skills", detail: "Cannot list directory (permission denied)" }]
+        let doc_perm = doctor_scan([], perm_issues, "", "", "", true, MAX_FILES)
+        assert doc_perm.status == "critical"
+        assert format_doctor(doc_perm)?.contains("cobertura=parcial")
+        // Verify sync refuses incomplete inventory (dangling agent root)
+        std.sys.Fs.make_dir_all("/h/.claude")?
+        std.sys.Fs.symlink("/missing", "/h/.claude/skills")?
+        let plan = sync_plan(sync_options("/h", "", "", []), "sync", false)
+        assert !plan.plan_valid
+        assert plan.errors_count > 0
+        std.sys.write_text("/bad-plan.json", std.json.encode(plan))?
+        assert load_plan_file("/bad-plan.json") is .None
+    }
+}
+
+test "MCP framing recovers from bad requests and enforces confirm and plan_id" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        let bad = mcp_handle_line("{bad", .Some("/h"), .Some("."))
+        assert bad.contains("-32700")
+        let null_id = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}", .Some("/h"), .Some("."))
+        assert null_id.contains("-32600")
+        let note = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", .Some("/h"), .Some("."))
+        assert note.is_empty()
+        let ok = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}", .Some("/h"), .Some("."))
+        assert ok.contains("\"id\":42")
+        assert ok.contains("\"result\":{}")
+        let plan_resp = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"plan_sync\",\"arguments\":{\"mode\":\"dedupe\"}}}", .Some("/h"), .Some("."))
+        let parsed = std.json.Value.parse(plan_resp)?
+        let sc = jfield(jfield(parsed, "result") ?? parsed, "structuredContent")
+        let pid = jstring(sc, "plan_id", "")
+        let false_confirm = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"confirm\":false,\"plan_id\":\"$pid\"}}}", .Some("/h"), .Some("."))
+        assert false_confirm.contains("\"isError\":true")
+        let missing_confirm = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"plan_id\":\"$pid\"}}}", .Some("/h"), .Some("."))
+        assert missing_confirm.contains("\"isError\":true")
+        let missing_pid = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"confirm\":true}}}", .Some("/h"), .Some("."))
+        assert missing_pid.contains("\"isError\":true")
+        assert std.sys.Fs.lstat("/h/.codex/skills/demo")?.kind == std.sys.FileKind.Dir
+    }
+}
+test "sync invalidates plan when source changes or target becomes symlink" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        let dry = sync_plan(sync_options("/h", "", "", []), "dedupe", false)
+        assert dry.planned_count == 1
+        // Change source SKILL.md after dry-run
+        std.sys.write_text("/h/.agents/skills/demo/SKILL.md", "modified-source")?
+        let stale_src = sync_plan(SyncOptions {
+            home: "/h", hub: "", targets: "", sources: [],
+            expected_plan_id: dry.plan_id.clone(), keep_backups: false,
+        }, "dedupe", true)
+        assert !stale_src.plan_valid
+        assert stale_src.dry_run
+        assert stale_src.applied_count == 0
+        assert stale_src.issues[0].kind == "plan_stale"
+        assert std.sys.Fs.lstat("/h/.codex/skills/demo")?.kind == std.sys.FileKind.Dir
+        // Restore source and replace target dir with a symlink
+        std.sys.write_text("/h/.agents/skills/demo/SKILL.md", "same")?
+        std.sys.Fs.remove_tree("/h/.codex/skills/demo")?
+        std.sys.Fs.symlink("/elsewhere", "/h/.codex/skills/demo")?
+        let stale_sym = sync_plan(SyncOptions {
+            home: "/h", hub: "", targets: "", sources: [],
+            expected_plan_id: dry.plan_id, keep_backups: false,
+        }, "dedupe", true)
+        assert !stale_sym.plan_valid
+        assert stale_sym.applied_count == 0
+        assert stale_sym.issues[0].kind == "plan_stale"
+        assert std.sys.Fs.read_link("/h/.codex/skills/demo")? == "/elsewhere"
+    }
+}
+
+test "doctor detects mdc missing frontmatter invalid utf8 content duplicates and bad openai yaml" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.cursor/rules")?
+        std.sys.write_text("/h/.cursor/rules/plain.mdc", "just text without frontmatter\n")?
+        std.sys.Fs.make_dir_all("/h/.agents/skills/bin")?
+        std.sys.Fs.write("/h/.agents/skills/bin/SKILL.md", b"\xff\xfe")?
+        std.sys.Fs.make_dir_all("/h/.agents/skills/dup-a")?
+        std.sys.Fs.make_dir_all("/h/.agents/skills/dup-b")?
+        std.sys.write_text("/h/.agents/skills/dup-a/SKILL.md", "identical body")?
+        std.sys.write_text("/h/.agents/skills/dup-b/SKILL.md", "identical body")?
+        std.sys.Fs.make_dir_all("/h/.agents/skills/bad-yaml/agents")?
+        std.sys.write_text("/h/.agents/skills/bad-yaml/SKILL.md", "---\nname: bad-yaml\n---\nbody\n")?
+        std.sys.write_text("/h/.agents/skills/bad-yaml/agents/openai.yaml", "policy:\n  allow_implicit_invocation: maybe\n")?
+        let roots: Vec<DiscoveredRoot> = [
+            explicit_root("/h/.cursor/rules"),
+            explicit_root("/h/.agents/skills"),
+        ]
+        let doc = doctor_scan(roots, [], "", "", "", true, MAX_FILES)
+        let encoded = std.json.encode(doc)
+        assert doc.status == "critical"
+        assert encoded.contains("missing_frontmatter")
+        assert encoded.contains("DR-META-003")
+        assert encoded.contains("DR-DUP-002")
+        assert encoded.contains("DR-META-002")
+    }
+}
+
+test "MCP apply_sync supports keep_backups and preserves backups" {
+    provide { std.sys.MemFs } {
+        seed_pair()?
+        let plan_resp = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"plan_sync\",\"arguments\":{\"mode\":\"dedupe\",\"keep_backups\":true}}}", .Some("/h"), .Some("."))
+        let parsed = std.json.Value.parse(plan_resp)?
+        let sc = jfield(jfield(parsed, "result") ?? parsed, "structuredContent")
+        let plan_id = jstring(sc, "plan_id", "")
+        // Changing keep_backups without re-planning must be rejected as plan_stale
+        let mismatched = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"confirm\":true,\"plan_id\":\"$plan_id\",\"keep_backups\":false}}}", .Some("/h"), .Some("."))
+        assert mismatched.contains("\"isError\":true")
+        assert mismatched.contains("plan_stale")
+        assert std.sys.Fs.lstat("/h/.codex/skills/demo")?.kind == std.sys.FileKind.Dir
+        let applied = mcp_handle_line("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_sync\",\"arguments\":{\"mode\":\"dedupe\",\"confirm\":true,\"plan_id\":\"$plan_id\",\"keep_backups\":true}}}", .Some("/h"), .Some("."))
+        assert applied.contains("\"isError\":false")
+        assert applied.contains("\"applied_count\":1")
+        assert applied.contains("demo.chopux-bak")
+        assert entry_exists_nofollow("/h/.codex/skills/demo.chopux-bak")
+        assert std.sys.Fs.resolve("/h/.codex/skills/demo")? == "/h/.agents/skills/demo"
     }
 }
